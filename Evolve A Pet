@@ -47,6 +47,7 @@ local state = {
 	targets = {},        -- [rarity] = true
 	autoRoll = false,    -- not saved, so it never starts spending on its own
 	autoBuy = false,
+	antiAfk = true,
 	webhookUrl = "",
 	webhookAlerts = true,
 }
@@ -65,6 +66,7 @@ local function loadSettings()
 			end
 		end
 		state.autoBuy = data.autoBuy == true
+		state.antiAfk = data.antiAfk ~= false
 		if type(data.webhookUrl) == "string" then state.webhookUrl = data.webhookUrl end
 		state.webhookAlerts = data.webhookAlerts ~= false
 	end
@@ -84,6 +86,7 @@ local function saveSettings()
 		writefile(SAVE_FILE, HttpService:JSONEncode({
 			targets = selectedList(),
 			autoBuy = state.autoBuy,
+			antiAfk = state.antiAfk,
 			webhookUrl = state.webhookUrl,
 			webhookAlerts = state.webhookAlerts,
 		}))
@@ -347,6 +350,83 @@ statusPara = Tab:Paragraph({
 	Desc = "Idle",
 })
 
+-- ANTI-AFK --------------------------------------------------------------
+-- Sends a tiny fake input when Roblox says you're idle, plus every 5 minutes as a backup.
+local AFK_INTERVAL = 300
+local afkPara
+local lastInput = os.clock()
+
+local function setAfkStatus(text)
+	pcall(function() afkPara:SetDesc(text) end)
+end
+
+local function sendInput()
+	lastInput = os.clock()
+
+	-- method 1: right click through VirtualUser
+	local ok, err = pcall(function()
+		local VirtualUser = game:GetService("VirtualUser")
+		local camera = workspace.CurrentCamera
+		VirtualUser:CaptureController()
+		VirtualUser:Button2Down(Vector2.new(0, 0), camera.CFrame)
+		task.wait(0.1)
+		VirtualUser:Button2Up(Vector2.new(0, 0), camera.CFrame)
+	end)
+
+	-- method 2: tap Right Ctrl, only if method 1 errored
+	if not ok then
+		local ok2, err2 = pcall(function()
+			local VirtualInput = game:GetService("VirtualInputManager")
+			VirtualInput:SendKeyEvent(true, Enum.KeyCode.RightControl, false, game)
+			task.wait(0.1)
+			VirtualInput:SendKeyEvent(false, Enum.KeyCode.RightControl, false, game)
+		end)
+		ok, err = ok2, tostring(err) .. " / " .. tostring(err2)
+	end
+
+	if ok then
+		setAfkStatus("Last input sent at " .. os.date("%H:%M:%S"))
+	else
+		warn("[VintHub] anti-AFK failed: " .. tostring(err))
+		setAfkStatus("FAILED: your executor can't send input (see F9)")
+	end
+end
+
+Tab:Toggle({
+	Title = "Anti-AFK",
+	Desc = "Helps stop the idle kick",
+	Value = state.antiAfk,
+	Callback = function(on)
+		if building then return end
+		state.antiAfk = on
+		saveSettings()
+		if on then
+			task.spawn(sendInput) -- immediate check that it works
+		else
+			setAfkStatus("Off")
+		end
+	end,
+})
+
+afkPara = Tab:Paragraph({
+	Title = "Anti-AFK status",
+	Desc = state.antiAfk and "On, waiting" or "Off",
+})
+
+local idleConnection = player.Idled:Connect(function()
+	if alive and state.antiAfk then sendInput() end
+end)
+table.insert(extras, function() idleConnection:Disconnect() end)
+
+task.spawn(function()
+	while alive do
+		if state.antiAfk and os.clock() - lastInput >= AFK_INTERVAL then
+			sendInput()
+		end
+		task.wait(5)
+	end
+end)
+
 -- WEBHOOK TAB -----------------------------------------------------------
 local okWeb, errWeb = pcall(function()
 	local WebTab = Window:Tab({ Title = "Webhook", Icon = "send" })
@@ -500,3 +580,4 @@ pcall(function() Window:SelectTab(1) end)
 
 building = false
 notify("VintHub", "Loaded")
+if state.antiAfk then task.spawn(sendInput) end
