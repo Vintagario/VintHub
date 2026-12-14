@@ -1,0 +1,502 @@
+-- VintHub Auto Roll (WindUI)
+-- Tabs: Main / Webhook. RightShift hides or shows the window.
+
+-- only run in this game
+local PLACE_ID = 87702110422798
+if game.PlaceId ~= PLACE_ID then
+	warn("[VintHub] wrong game (PlaceId " .. tostring(game.PlaceId) .. "), not running")
+	return
+end
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local player = Players.LocalPlayer
+
+---------------------------------------------------------------------
+-- SINGLE INSTANCE (re-executing closes the previous copy, then reloads)
+---------------------------------------------------------------------
+local env = (getgenv and getgenv()) or _G
+if type(env.VintHubCleanup) == "function" then
+	pcall(env.VintHubCleanup)
+	task.wait(0.5)
+end
+if type(_G.StopAutoRoll) == "function" then
+	pcall(_G.StopAutoRoll) -- stop the standalone AutoRoll script if it's running
+end
+
+local alive = true
+local extras = {}
+env.VintHubCleanup = function()
+	alive = false
+	for _, f in ipairs(extras) do
+		pcall(f)
+	end
+end
+
+---------------------------------------------------------------------
+-- SETTINGS
+---------------------------------------------------------------------
+local SAVE_FILE = "VintHubAutoRoll.json"
+local RARITIES = {
+	"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic",
+	"Cosmic", "Secret", "Eternal", "Divine", "Primordial",
+}
+
+local state = {
+	targets = {},        -- [rarity] = true
+	autoRoll = false,    -- not saved, so it never starts spending on its own
+	autoBuy = false,
+	webhookUrl = "",
+	webhookAlerts = true,
+}
+
+local function loadSettings()
+	if not (isfile and readfile) then return end
+	local ok, data = pcall(function()
+		if isfile(SAVE_FILE) then
+			return HttpService:JSONDecode(readfile(SAVE_FILE))
+		end
+	end)
+	if ok and type(data) == "table" then
+		if type(data.targets) == "table" then
+			for _, name in ipairs(data.targets) do
+				if table.find(RARITIES, name) then state.targets[name] = true end
+			end
+		end
+		state.autoBuy = data.autoBuy == true
+		if type(data.webhookUrl) == "string" then state.webhookUrl = data.webhookUrl end
+		state.webhookAlerts = data.webhookAlerts ~= false
+	end
+end
+
+local function selectedList()
+	local arr = {}
+	for _, n in ipairs(RARITIES) do
+		if state.targets[n] then table.insert(arr, n) end
+	end
+	return arr
+end
+
+local function saveSettings()
+	if not writefile then return end
+	pcall(function()
+		writefile(SAVE_FILE, HttpService:JSONEncode({
+			targets = selectedList(),
+			autoBuy = state.autoBuy,
+			webhookUrl = state.webhookUrl,
+			webhookAlerts = state.webhookAlerts,
+		}))
+	end)
+end
+
+loadSettings()
+
+---------------------------------------------------------------------
+-- GAME ACCESS
+---------------------------------------------------------------------
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local BabyButton, BabyRoll
+
+local okGame, errGame = pcall(function()
+	local plotScripts = player:WaitForChild("PlayerScripts", 10):WaitForChild("Game", 10):WaitForChild("Plot", 10)
+	BabyButton = require(plotScripts:WaitForChild("BabyButton", 10))
+	BabyRoll = require(ReplicatedStorage:WaitForChild("GameServices", 10):WaitForChild("BabyRoll", 10))
+end)
+if not okGame then
+	warn("[VintHub] game scripts not found: " .. tostring(errGame))
+end
+
+local function getMyPlot()
+	for _, plot in ipairs(workspace.Plots:GetChildren()) do
+		local data = plot:FindFirstChild("Data")
+		local owner = data and data:FindFirstChild("Owner")
+		if owner and owner.Value == player then
+			return plot
+		end
+	end
+end
+
+-- the pet on your pad: id, name, rarity (nil if the pad is empty)
+local function getPadPet(plot)
+	local value = BabyRoll.GetResultValue(plot)
+	local id, name = BabyRoll.DecodeResult(value and value.Value)
+	if not id then return nil end
+	local data = BabyRoll.GetData(name)
+	return id, name, data and data.Rarity
+end
+
+local function getBuyPrompt(plot)
+	local anchor = plot:FindFirstChild("BuyPromptAnchor", true)
+	return anchor and anchor:FindFirstChildWhichIsA("ProximityPrompt")
+end
+
+local function pressPrompt(prompt)
+	if fireproximityprompt then
+		fireproximityprompt(prompt)
+	else
+		prompt:InputHoldBegin()
+		task.wait(prompt.HoldDuration + 0.1)
+		prompt:InputHoldEnd()
+	end
+end
+
+---------------------------------------------------------------------
+-- WEBHOOK
+---------------------------------------------------------------------
+local function sendWebhook(message)
+	local send = (syn and syn.request) or http_request or request
+	if not send then return false, "Your executor has no request function" end
+	if not (state.webhookUrl:match("^https://discord%.com/api/webhooks/")
+		or state.webhookUrl:match("^https://discordapp%.com/api/webhooks/")) then
+		return false, "Enter a Discord webhook URL first"
+	end
+	local ok, response = pcall(send, {
+		Url = state.webhookUrl,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = HttpService:JSONEncode({ content = message }),
+	})
+	if not ok then return false, tostring(response) end
+	local code = response and response.StatusCode
+	if code and code >= 300 then return false, "Discord returned " .. code end
+	return true, "Sent"
+end
+
+---------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------
+local WINDUI_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
+
+local okLoad, WindUI = pcall(function()
+	return loadstring(game:HttpGet(WINDUI_URL))()
+end)
+if not okLoad or type(WindUI) ~= "table" then
+	warn("[VintHub] couldn't load WindUI: " .. tostring(WindUI))
+	env.VintHubCleanup()
+	return
+end
+
+local gameName = game.Name
+pcall(function()
+	local info = MarketplaceService:GetProductInfo(game.PlaceId)
+	if info and info.Name and info.Name ~= "" then gameName = info.Name end
+end)
+
+local function registerTheme()
+	local function hex(h) return Color3.fromHex(h) end
+	local base = {
+		Name = "VintBlue",
+		Accent = hex("#2563eb"),
+		Dialog = hex("#0b1530"),
+		Outline = hex("#3b82f6"),
+		Text = hex("#e8f1ff"),
+		Placeholder = hex("#7f93b8"),
+		Background = hex("#0a1228"),
+		Button = hex("#1e3a8a"),
+		Icon = hex("#93c5fd"),
+	}
+
+	local okGradient = pcall(function()
+		local theme = table.clone(base)
+		theme.Accent = WindUI:Gradient({
+			["0"] = { Color = hex("#1d4ed8"), Transparency = 0 },
+			["100"] = { Color = hex("#38bdf8"), Transparency = 0 },
+		}, { Rotation = 45 })
+		theme.Background = WindUI:Gradient({
+			["0"] = { Color = hex("#050b1f"), Transparency = 0 },
+			["100"] = { Color = hex("#0f2a5c"), Transparency = 0 },
+		}, { Rotation = 45 })
+		WindUI:AddTheme(theme)
+	end)
+	if okGradient then return "VintBlue" end
+
+	local okSolid = pcall(function() WindUI:AddTheme(base) end)
+	return okSolid and "VintBlue" or "Dark"
+end
+
+local themeName = registerTheme()
+local building = true
+
+local Window = WindUI:CreateWindow({
+	Title = "VintHub | " .. gameName,
+	Icon = "star",
+	Theme = themeName,
+	Folder = "VintHub",
+	ToggleKey = Enum.KeyCode.RightShift,
+})
+
+pcall(function() WindUI:SetTheme(themeName) end)
+table.insert(extras, function() Window:Destroy() end)
+
+pcall(function()
+	Window:EditOpenButton({
+		Title = "VintHub",
+		Icon = "star",
+		Enabled = true,
+		OnlyMobile = false,
+		Draggable = true,
+	})
+end)
+
+local Tab = Window:Tab({ Title = "Main", Icon = "home" })
+
+local function notify(title, content)
+	pcall(function()
+		WindUI:Notify({ Title = title, Content = content, Duration = 4 })
+	end)
+end
+
+-- MAIN TAB -------------------------------------------------------------
+local SELECT_ALL, CLEAR_ALL = "★ Select All", "✖ Clear All"
+local dropdownValues = { SELECT_ALL, CLEAR_ALL }
+for _, n in ipairs(RARITIES) do table.insert(dropdownValues, n) end
+local applying = false
+local targetDropdown
+
+targetDropdown = Tab:Dropdown({
+	Title = "Stop on rarity",
+	Desc = "Rolling pauses when you get any of these",
+	Values = dropdownValues,
+	Value = selectedList(),
+	Multi = true,
+	AllowNone = true,
+	Callback = function(chosen)
+		if building or applying then return end
+
+		local picked = {}
+		if type(chosen) == "table" then
+			for k, v in pairs(chosen) do
+				if type(v) == "string" then
+					picked[v] = true
+				elseif v == true and type(k) == "string" then
+					picked[k] = true
+				end
+			end
+		elseif type(chosen) == "string" then
+			picked[chosen] = true
+		end
+
+		local special = picked[SELECT_ALL] or picked[CLEAR_ALL]
+		table.clear(state.targets)
+		if picked[SELECT_ALL] then
+			for _, n in ipairs(RARITIES) do state.targets[n] = true end
+		elseif not picked[CLEAR_ALL] then
+			for n in pairs(picked) do state.targets[n] = true end
+		end
+		saveSettings()
+
+		if special then
+			applying = true
+			pcall(function() targetDropdown:Select(selectedList()) end)
+			applying = false
+		end
+	end,
+})
+
+local rollToggle, statusPara
+local rolls = 0
+
+local function setStatus(text)
+	pcall(function() statusPara:SetDesc(text) end)
+end
+
+local function stopRolling(reason)
+	state.autoRoll = false
+	setStatus(reason)
+	pcall(function() rollToggle:Set(false) end)
+end
+
+rollToggle = Tab:Toggle({
+	Title = "Auto Roll",
+	Desc = "Waits on a selected rarity, rolls again once it's gone",
+	Value = false,
+	Callback = function(on)
+		if building or on == state.autoRoll then return end
+
+		if on and (not okGame or #selectedList() == 0) then
+			local why = okGame and "Pick a rarity first" or "Game scripts not found"
+			notify("VintHub", why)
+			stopRolling(why)
+			return
+		end
+
+		state.autoRoll = on
+		if on then
+			rolls = 0
+			setStatus("Rolling...")
+		else
+			setStatus("Stopped after " .. rolls .. " rolls")
+		end
+	end,
+})
+
+Tab:Toggle({
+	Title = "Auto Buy",
+	Desc = "Spends cash to buy pets of a selected rarity",
+	Value = state.autoBuy,
+	Callback = function(on)
+		if building then return end
+		state.autoBuy = on
+		saveSettings()
+	end,
+})
+
+statusPara = Tab:Paragraph({
+	Title = "Status",
+	Desc = "Idle",
+})
+
+-- WEBHOOK TAB -----------------------------------------------------------
+local okWeb, errWeb = pcall(function()
+	local WebTab = Window:Tab({ Title = "Webhook", Icon = "send" })
+
+	WebTab:Input({
+		Title = "Webhook URL",
+		Desc = "Saved in plain text in your settings file.",
+		Value = state.webhookUrl,
+		Placeholder = "https://discord.com/api/webhooks/...",
+		Callback = function(text)
+			if building then return end
+			state.webhookUrl = (tostring(text or ""):gsub("%s", ""))
+			saveSettings()
+		end,
+	})
+
+	WebTab:Toggle({
+		Title = "Alerts",
+		Desc = "Message me when a target is rolled",
+		Value = state.webhookAlerts,
+		Callback = function(on)
+			if building then return end
+			state.webhookAlerts = on
+			saveSettings()
+		end,
+	})
+
+	WebTab:Button({
+		Title = "Send test message",
+		Callback = function()
+			local _, message = sendWebhook("VintHub test message")
+			notify("Webhook", message)
+		end,
+	})
+end)
+if not okWeb then
+	warn("[VintHub] webhook tab failed: " .. tostring(errWeb))
+end
+
+---------------------------------------------------------------------
+-- ROLL LOOP
+-- Wanted pet on the pad: wait (and buy if Auto Buy is on). Otherwise: roll.
+---------------------------------------------------------------------
+local function announce(message)
+	notify("VintHub", message)
+	if state.webhookAlerts and state.webhookUrl ~= "" then
+		task.spawn(function()
+			local ok, why = sendWebhook(player.Name .. ": " .. message)
+			if not ok then notify("Webhook", why) end
+		end)
+	end
+end
+
+task.spawn(function()
+	local foundId, sawPrompt, lastBuy = nil, false, 0
+	local idleSince = nil
+	local fails = 0
+
+	local function step()
+		local plot = getMyPlot()
+		if not plot then
+			stopRolling("Couldn't find your plot")
+			return
+		end
+		if BabyButton.IsBusy() then return end -- roll still animating
+
+		local id, name, rarity = getPadPet(plot)
+		if id and not rarity then
+			stopRolling("Unknown rarity for " .. tostring(name) .. ", not rolling over it")
+			return
+		end
+
+		-- a wanted pet is on the pad
+		if id and state.targets[rarity] then
+			if foundId ~= id then
+				foundId, sawPrompt, lastBuy = id, false, 0
+				announce("Got " .. name .. " (" .. rarity .. ") after " .. rolls .. " rolls")
+			end
+
+			local prompt = getBuyPrompt(plot)
+			if prompt then
+				sawPrompt = true
+				-- the game colours the price when you can't afford it
+				if prompt:GetAttribute("ObjectTextColor") then
+					setStatus("Holding " .. name .. " (not enough cash)")
+					return
+				end
+				setStatus("Holding " .. name .. " (" .. rarity .. ")")
+				if state.autoBuy and os.clock() - lastBuy > 3 then
+					lastBuy = os.clock()
+					pressPrompt(prompt)
+				end
+				return
+			elseif not sawPrompt then
+				setStatus("Found " .. name .. ", waiting for the Buy prompt")
+				return
+			end
+			-- the prompt was there and is gone: bought or removed, so roll again
+		end
+
+		if not BabyButton.CanRoll() then
+			idleSince = idleSince or os.clock()
+			if os.clock() - idleSince > 30 then
+				stopRolling(BabyButton.Exists() and "Can't roll for 30s"
+					or "Roll button not found. Go to your plot.")
+			end
+			return
+		end
+		idleSince = nil
+
+		if not BabyButton.Press(false) then return end
+
+		-- wait for the new pet and for the animation to finish
+		local started = os.clock()
+		while alive and os.clock() - started < 15 do
+			task.wait(0.2)
+			if not BabyButton.IsBusy() then
+				if getPadPet(plot) ~= id or os.clock() - started > 4 then break end
+			end
+		end
+
+		local newId, newName, newRarity = getPadPet(plot)
+		if newId and newId ~= id then
+			rolls += 1
+			fails = 0
+			setStatus("Roll " .. rolls .. ": " .. tostring(newName) .. " (" .. tostring(newRarity) .. ")")
+		else
+			fails += 1
+			if fails >= 3 then
+				stopRolling("Rolling isn't working")
+			end
+		end
+	end
+
+	while alive do
+		task.wait(0.3)
+		if not state.autoRoll then
+			foundId, idleSince, fails = nil, nil, 0
+			continue
+		end
+		local ok, why = pcall(step)
+		if not ok then
+			warn("[VintHub] " .. tostring(why))
+			stopRolling("Error, see console")
+		end
+	end
+end)
+
+pcall(function() Tab:Select() end)
+pcall(function() Window:SelectTab(1) end)
+
+building = false
+notify("VintHub", "Loaded")
