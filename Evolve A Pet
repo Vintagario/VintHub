@@ -43,14 +43,39 @@ local RARITIES = {
 	"Cosmic", "Secret", "Eternal", "Divine", "Primordial",
 }
 
+local FRUIT_RARITIES = {
+	"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic",
+	"Cosmic", "Secret", "Eternal", "Divine",
+}
+local FRUIT_RANK = {}
+for i, n in ipairs(FRUIT_RARITIES) do FRUIT_RANK[n] = i end
+
 local state = {
 	targets = {},        -- [rarity] = true
 	autoRoll = false,    -- not saved, so it never starts spending on its own
 	autoBuy = false,
 	antiAfk = true,
+	fruitTargets = {},   -- [rarity] = true
+	farm = false,        -- not saved, so it never starts walking on its own
+	earlyTp = true,      -- teleport right after firing the prompt
+	tpDelay = 0.1,       -- seconds to wait after firing before teleporting
+	sprintW = true,      -- farm walks by holding W + Shift
+	holdSafe = false,    -- keep re-teleporting after pickup (experiment)
+	tpMode = "Instant",  -- Instant / Hops / Run
+	debug = true,        -- farm debug log
+	minXp = 0,           -- farm only steals fruits worth at least this much XP (0 = any)
+	spawnPos = nil,      -- remembered SpawnLocation position (saved)
 	webhookUrl = "",
 	webhookAlerts = true,
 }
+
+local function fruitSelected()
+	local arr = {}
+	for _, n in ipairs(FRUIT_RARITIES) do
+		if state.fruitTargets[n] then table.insert(arr, n) end
+	end
+	return arr
+end
 
 local function loadSettings()
 	if not (isfile and readfile) then return end
@@ -67,6 +92,25 @@ local function loadSettings()
 		end
 		state.autoBuy = data.autoBuy == true
 		state.antiAfk = data.antiAfk ~= false
+		state.sprintW = data.sprintW ~= false
+		state.minXp = math.max(0, tonumber(data.minXp) or 0)
+		state.earlyTp = data.earlyTp ~= false
+		state.holdSafe = data.holdSafe == true
+		state.debug = data.debug ~= false
+		if tonumber(data.tpDelay) and tonumber(data.tpDelay) >= 0 and tonumber(data.tpDelay) <= 0.5 then
+			state.tpDelay = tonumber(data.tpDelay)
+		end
+		if data.tpMode == "Instant" or data.tpMode == "Hops" or data.tpMode == "Run" then
+			state.tpMode = data.tpMode
+		end
+		if type(data.spawnPos) == "table" and tonumber(data.spawnPos.x) and tonumber(data.spawnPos.y) and tonumber(data.spawnPos.z) then
+			state.spawnPos = Vector3.new(data.spawnPos.x, data.spawnPos.y, data.spawnPos.z)
+		end
+		if type(data.fruitRarities) == "table" then
+			for _, name in ipairs(data.fruitRarities) do
+				if table.find(FRUIT_RARITIES, name) then state.fruitTargets[name] = true end
+			end
+		end
 		if type(data.webhookUrl) == "string" then state.webhookUrl = data.webhookUrl end
 		state.webhookAlerts = data.webhookAlerts ~= false
 	end
@@ -87,6 +131,15 @@ local function saveSettings()
 			targets = selectedList(),
 			autoBuy = state.autoBuy,
 			antiAfk = state.antiAfk,
+			fruitRarities = fruitSelected(),
+			sprintW = state.sprintW,
+				minXp = state.minXp,
+				earlyTp = state.earlyTp,
+				holdSafe = state.holdSafe,
+				tpDelay = state.tpDelay,
+				tpMode = state.tpMode,
+				debug = state.debug,
+			spawnPos = state.spawnPos and { x = state.spawnPos.X, y = state.spawnPos.Y, z = state.spawnPos.Z } or nil,
 			webhookUrl = state.webhookUrl,
 			webhookAlerts = state.webhookAlerts,
 		}))
@@ -94,6 +147,8 @@ local function saveSettings()
 end
 
 loadSettings()
+
+local farmBusy = false -- true while a fruit trip is running (the roll loop waits)
 
 ---------------------------------------------------------------------
 -- GAME ACCESS
@@ -427,6 +482,1027 @@ task.spawn(function()
 	end
 end)
 
+local function announce(message)
+	notify("VintHub", message)
+	if state.webhookAlerts and state.webhookUrl ~= "" then
+		task.spawn(function()
+			local ok, why = sendWebhook(player.Name .. ": " .. message)
+			if not ok then notify("Webhook", why) end
+		end)
+	end
+end
+
+-- FARM TAB --------------------------------------------------------------
+-- Walks to the best fruit you selected (rarest first), holds its StealPrompt,
+-- teleports to SpawnLocation, checks the fruit didn't come back, teleports back to
+-- where the trip started, then walks to the next one.
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local MOVE_BIND = "VintHubFarmMove"
+local FAIL_WINDOW = 4        -- seconds in the safezone to see if the steal failed
+local WALK_TIMEOUT = 30      -- give up on one fruit after this long
+local RETRY_COOLDOWN = 20    -- don't retry a failed fruit for this long
+
+local FarmTab = Window:Tab({ Title = "Farm", Icon = "sprout" })
+local farmPara, farmToggle
+local fruitDropdown
+local applyingFruit = false
+local cooldown = {}
+
+local function setFarmStatus(text)
+	pcall(function() farmPara:SetDesc(text) end)
+end
+
+local function farmActive()
+	return alive and state.farm
+end
+
+local function getFruitFolder()
+	local terrain = workspace:FindFirstChild("Terrain")
+	return (terrain and terrain:FindFirstChild("Fruits")) or workspace:FindFirstChild("Fruits")
+end
+
+local function fruitRarity(fruit)
+	local r = fruit:GetAttribute("Rarity")
+	if r == nil then
+		local v = fruit:FindFirstChild("Rarity")
+		if v and v:IsA("ValueBase") then r = v.Value end
+	end
+	return r ~= nil and tostring(r) or nil
+end
+
+local function getStealPrompt(fruit)
+	local prompt = fruit:FindFirstChild("StealPrompt", true)
+	if prompt and prompt:IsA("ProximityPrompt") then return prompt end
+end
+
+local function promptPosition(prompt, fruit)
+	local parent = prompt.Parent
+	if parent and parent:IsA("BasePart") then return parent.Position end
+	if parent and parent:IsA("Attachment") then return parent.WorldPosition end
+	return fruit:GetPivot().Position
+end
+
+local function getCharacter()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then return char, hum, root end
+end
+
+local function fruitKey(fruit, pos)
+	return fruit.Name .. "@" .. math.floor(pos.X) .. "," .. math.floor(pos.Z)
+end
+
+-- DEBUG LOG -------------------------------------------------------------
+-- Everything the farm does is recorded here (kept in memory, saved to a file, and
+-- copyable with the "Copy debug log" button).
+local DEBUG_FILE = "VintHubFarmDebug.txt"
+local debugOn = state.debug ~= false
+local debugLines = {}
+local debugStart = os.clock()
+local debugDirty, lastFlush = false, 0
+
+local function dbg(fmt, ...)
+	if not debugOn then return end
+	local ok, text = pcall(string.format, fmt, ...)
+	if not ok then text = tostring(fmt) .. " (format error)" end
+	table.insert(debugLines, ("[%7.2f] %s"):format(os.clock() - debugStart, text))
+	if #debugLines > 800 then table.remove(debugLines, 1) end
+	debugDirty = true
+end
+
+local function flushDebug(force)
+	if not debugDirty or not writefile then return end
+	if not force and os.clock() - lastFlush < 2 then return end
+	lastFlush, debugDirty = os.clock(), false
+	pcall(writefile, DEBUG_FILE, table.concat(debugLines, "\n"))
+end
+
+local function v3(v)
+	return v and ("(%.0f,%.0f,%.0f)"):format(v.X, v.Y, v.Z) or "nil"
+end
+
+local function snap()
+	local _, hum, root = getCharacter()
+	if not root then return "no character (dead or loading)" end
+	return ("pos=%s hp=%.0f state=%s ws=%.0f anchored=%s sit=%s"):format(
+		v3(root.Position), hum.Health, tostring(hum:GetState()), hum.WalkSpeed,
+		tostring(root.Anchored), tostring(hum.Sit))
+end
+
+-- monsters / other players near a point
+local function threats(pos)
+	local found = {}
+	pcall(function()
+		for _, part in ipairs(workspace:GetPartBoundsInRadius(pos, 60, OverlapParams.new())) do
+			local model = part:FindFirstAncestorOfClass("Model")
+			if model and model ~= player.Character and model:FindFirstChildOfClass("Humanoid") then
+				found[model] = true
+			end
+		end
+	end)
+	local out = {}
+	for model in pairs(found) do
+		local kind = Players:GetPlayerFromCharacter(model) and "player" or "npc"
+		table.insert(out, ("%s[%s %.0f studs]"):format(model.Name, kind, (model:GetPivot().Position - pos).Magnitude))
+	end
+	return #out > 0 and table.concat(out, ", ") or "none"
+end
+
+-- the game's own result messages for a steal
+local tripSignals = { delivered = false, caught = false }
+
+-- logs the server -> client events fired during a trip (capped), to see what the game says
+local function watchRemotes()
+	local conns, count = {}, 0
+	for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+		if d:IsA("RemoteEvent") then
+			table.insert(conns, d.OnClientEvent:Connect(function(...)
+				local name = (...)
+				if name == "FruitDelivered" then
+					tripSignals.delivered = true
+				elseif name == "PlayerCaught" then
+					tripSignals.caught = true
+				end
+				if name == "PetCollected" or name == "GameMessage" then return end -- too noisy
+				count += 1
+				if count > 60 then return end
+				local args = {}
+				for i = 1, math.min(select("#", ...), 4) do
+					local a = select(i, ...)
+					args[i] = typeof(a) == "table" and "table" or tostring(a)
+				end
+				dbg("REMOTE %s(%s)", d.Name, table.concat(args, ", "))
+			end))
+		end
+	end
+	return function()
+		for _, c in ipairs(conns) do c:Disconnect() end
+	end
+end
+
+-- XP a fruit gives, from the game's own formula (nil if it can't be worked out)
+local EvolutionMod
+pcall(function()
+	EvolutionMod = require(ReplicatedStorage.GameServices.Evolution)
+end)
+
+local function fruitXp(fruit)
+	if not (EvolutionMod and EvolutionMod.GetFruitXp) then return nil end
+	local name = fruit:GetAttribute("FruitName") or fruit.Name
+	local ok, xp = pcall(EvolutionMod.GetFruitXp, name, fruit:GetAttribute("Weight"), fruit:GetAttribute("Mutations") or fruit:GetAttribute("Mutation"))
+	if ok and type(xp) == "number" and xp > 0 then return xp end
+	return nil
+end
+
+-- best fruit: highest XP first (then rarity, then distance). Fruits under Minimum XP are skipped.
+local function pickTarget(root)
+	local folder = getFruitFolder()
+	if not folder then return nil end
+	local best
+	for _, fruit in ipairs(folder:GetChildren()) do
+		local rarity = fruitRarity(fruit)
+		local prompt = getStealPrompt(fruit)
+		if rarity and state.fruitTargets[rarity] and prompt and prompt.Enabled then
+			local xp = fruitXp(fruit)
+			if (state.minXp or 0) <= 0 or (xp and xp >= state.minXp) then
+				local pos = promptPosition(prompt, fruit)
+				local key = fruitKey(fruit, pos)
+				if (cooldown[key] or 0) <= os.clock() then
+					local rank = FRUIT_RANK[rarity] or 0
+					local dist = (pos - root.Position).Magnitude
+					local score = xp or 0
+					local better = not best
+						or score > best.score
+						or (score == best.score and (rank > best.rank or (rank == best.rank and dist < best.dist)))
+					if better then
+						best = {
+							fruit = fruit, prompt = prompt, pos = pos, rarity = rarity, xp = xp, score = score,
+							rank = rank, dist = dist, key = key, folder = folder,
+						}
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function stopMoving()
+	local _, hum, root = getCharacter()
+	if hum and root then hum:MoveTo(root.Position) end
+end
+
+local function holdKey(key, on)
+	pcall(function()
+		game:GetService("VirtualInputManager"):SendKeyEvent(on, key, false, game)
+	end)
+end
+
+local function setSprint(on)
+	holdKey(Enum.KeyCode.LeftShift, on)
+end
+
+-- the walkable ground point under a prompt (big fruits can have it high up their body)
+local function groundOf(target)
+	local dest = target.pos
+	pcall(function()
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { target.fruit, player.Character }
+		local hit = workspace:Raycast(target.pos + Vector3.new(0, 2, 0), Vector3.new(0, -150, 0), params)
+		if hit then dest = hit.Position end
+	end)
+	return dest
+end
+
+-- Moves with Humanoid:Move(direction, false) every frame, the same call the game's own
+-- controls make, so it never touches the camera. Pathfinding gives the directions; it also
+-- jumps over obstacles in front of it and sidesteps when it gets stuck.
+local function runLoop(target, stopDist)
+	local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+	local flatMask = Vector3.new(1, 0, 1)
+	local started = os.clock()
+	local waypoints, index, pathState = nil, 2, "none"
+	local planned = false
+	local lastPlan, lastLog, lastJump = 0, 0, 0
+	local lastPos, lastMove = nil, os.clock()
+	local stuckCount, nudgeUntil, nudgeDir = 0, 0, Vector3.zero
+	local closeSince
+	local moveDir = Vector3.zero
+	local dest = groundOf(target)
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local function try(from, dst)
+		local ok = pcall(function() path:ComputeAsync(from, dst) end)
+		if ok and path.Status == Enum.PathStatus.Success then
+			waypoints, index = path:GetWaypoints(), 2
+			return true
+		end
+		return false
+	end
+
+	local function plan(from)
+		lastPlan = os.clock()
+		if try(from, dest) then
+			pathState = "full"
+			return
+		end
+		-- a far target may be outside the loaded map: path to a point part of the way there
+		local flat = (dest - from) * flatMask
+		if flat.Magnitude > 150 then
+			local mid = from + flat.Unit * 120
+			local hit = workspace:Raycast(mid + Vector3.new(0, 80, 0), Vector3.new(0, -200, 0), rayParams)
+			if try(from, hit and hit.Position or mid) then
+				pathState = "partial"
+				return
+			end
+		end
+		waypoints, pathState = nil, "none"
+	end
+
+	pcall(function() RunService:UnbindFromRenderStep(MOVE_BIND) end)
+	RunService:BindToRenderStep(MOVE_BIND, Enum.RenderPriority.Input.Value + 1, function()
+		if moveDir.Magnitude == 0 then return end
+		local _, hum = getCharacter()
+		if hum then hum:Move(moveDir, false) end
+	end)
+
+	local ok, result = pcall(function()
+		while farmActive() and target.fruit.Parent == target.folder and os.clock() - started < WALK_TIMEOUT do
+			local char, hum, root = getCharacter()
+			if not root then return false end
+			local pos = root.Position
+			local dist3 = (pos - target.pos).Magnitude
+			-- the prompt's real range only shows once the fruit has streamed in (big fruits: 20-35, not 12)
+			local liveRange = target.prompt.MaxActivationDistance
+			local liveStop = (liveRange and liveRange > 0) and math.max(4, liveRange * 0.8) or stopDist
+			if dist3 <= liveStop then return true end
+
+			local ignore = { char }
+			if typeof(target.fruit) == "Instance" then table.insert(ignore, target.fruit) end
+			rayParams.FilterDescendantsInstances = ignore
+
+			-- right under / next to the prompt but it's too high up: close enough, try it anyway
+			local flatDist = ((pos - target.pos) * flatMask).Magnitude
+			if flatDist <= 4 then
+				closeSince = closeSince or os.clock()
+				if os.clock() - closeSince > 0.6 then
+					dbg("WALK close enough: flat=%.1f but 3D=%.1f (stop %.1f), trying anyway", flatDist, dist3, stopDist)
+					return true
+				end
+			else
+				closeSince = nil
+			end
+
+			local exhausted = waypoints ~= nil and index > #waypoints
+			if not planned or (exhausted and os.clock() - lastPlan > 0.3) or (not waypoints and os.clock() - lastPlan > 2) then
+				planned = true
+				plan(pos)
+			end
+
+			local aim = dest
+			if waypoints then
+				while waypoints[index] and ((pos - waypoints[index].Position) * flatMask).Magnitude < 3 do
+					index += 1
+				end
+				local wp = waypoints[index]
+				if wp then
+					aim = wp.Position
+					if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+				end
+			end
+
+			local flat = (aim - pos) * flatMask
+			local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.zero
+			if os.clock() < nudgeUntil then dir = nudgeDir end
+
+			-- something solid right in front of the feet: jump
+			if dir.Magnitude > 0 and os.clock() - lastJump > 0.4 then
+				local len = math.clamp(hum.WalkSpeed * 0.1, 4, 12)
+				local hit = workspace:Raycast(pos - Vector3.new(0, 2, 0), dir * len, rayParams)
+				if hit and hit.Instance.CanCollide then
+					hum.Jump = true
+					lastJump = os.clock()
+				end
+			end
+			moveDir = dir
+
+			-- not making progress: jump, re-plan, and after that sidestep a little
+			if not lastPos or (pos - lastPos).Magnitude > 1 then
+				lastPos, lastMove = pos, os.clock()
+			elseif os.clock() - lastMove > 1.2 then
+				stuckCount += 1
+				hum.Jump = true
+				plan(pos)
+				if stuckCount >= 2 and dir.Magnitude > 0 then
+					nudgeDir = Vector3.new(-dir.Z, 0, dir.X) * ((stuckCount % 2 == 0) and 1 or -1)
+					nudgeUntil = os.clock() + 0.5
+				end
+				dbg("WALK stuck #%d at %s: jump, re-plan (%s)%s", stuckCount, v3(pos), pathState, nudgeUntil > os.clock() and ", sidestep" or "")
+				lastMove = os.clock()
+			end
+
+			if os.clock() - lastLog > 2 then
+				lastLog = os.clock()
+				dbg("  walk: 3D=%.0f flat=%.0f dy=%.1f path=%s wp=%d/%d stuck=%d", dist3, flatDist, target.pos.Y - pos.Y, pathState, index, waypoints and #waypoints or 0, stuckCount)
+			end
+
+			task.wait()
+		end
+
+		local _, _, root = getCharacter()
+		return root ~= nil and (root.Position - target.pos).Magnitude <= stopDist
+	end)
+
+	moveDir = Vector3.zero
+	pcall(function() RunService:UnbindFromRenderStep(MOVE_BIND) end)
+	local _, hum = getCharacter()
+	if hum then hum:Move(Vector3.zero, false) end
+	if not ok then error(result) end
+	return result
+end
+
+local function walkTo(target, stopDist)
+	if state.sprintW then setSprint(true) end
+	local ok, result = pcall(runLoop, target, stopDist)
+	if state.sprintW then setSprint(false) end
+	if not ok then error(result) end
+	return result
+end
+
+local function fruitGone(target)
+	return target.fruit.Parent ~= target.folder
+end
+
+-- Sets the position for a few frames and checks it stuck (a single CFrame set can be
+-- overwritten by physics or the server). Returns true if you ended up there.
+local function teleportTo(cf, tag)
+	tag = tag or "?"
+	local goal = cf.Position
+	local started = os.clock()
+	local deadline = started + 1
+	local settled, frames = 0, 0
+	dbg("TP[%s] start goal=%s %s", tag, v3(goal), snap())
+	repeat
+		local char, _, root = getCharacter()
+		if not root then
+			dbg("TP[%s] aborted: no character", tag)
+			return false
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		char:PivotTo(cf)
+		RunService.Heartbeat:Wait()
+		frames += 1
+		settled = (root.Position - goal).Magnitude < 8 and settled + 1 or 0
+	until settled >= 3 or os.clock() > deadline
+	local _, _, root = getCharacter()
+	local dist = root and (root.Position - goal).Magnitude or -1
+	local ok = root ~= nil and dist < 15
+	dbg("TP[%s] %s after %d frames, %.2fs, dist=%.1f | %s", tag, ok and "OK" or "FAILED", frames, os.clock() - started, dist, snap())
+	return ok
+end
+
+-- How to get to the safe zone / back home:
+--   Instant = teleport, Hops = a few short jumps, Run = run there (slowest, most legit)
+local HOP_SIZE, HOP_DELAY = 150, 0.1
+local function travelTo(cf, tag)
+	local mode = state.tpMode or "Instant"
+	if mode == "Instant" then return teleportTo(cf, tag) end
+
+	local goal = cf.Position
+	local started = os.clock()
+	dbg("TRAVEL[%s] mode=%s goal=%s", tag, mode, v3(goal))
+
+	if mode == "Hops" then
+		for _ = 1, 60 do
+			local char, _, root = getCharacter()
+			if not root then return false end
+			local delta = goal - root.Position
+			if delta.Magnitude <= HOP_SIZE then break end
+			root.AssemblyLinearVelocity = Vector3.zero
+			char:PivotTo(CFrame.new(root.Position + delta.Unit * HOP_SIZE))
+			task.wait(HOP_DELAY)
+		end
+		local ok = teleportTo(cf, tag .. "-final")
+		dbg("TRAVEL[%s] hops finished in %.2fs ok=%s", tag, os.clock() - started, tostring(ok))
+		return ok
+	end
+
+	-- Run: a fake target with no parent, so the run loop never thinks it was taken
+	if state.sprintW then setSprint(true) end
+	local fake = { fruit = {}, folder = nil, pos = goal }
+	local ok, reached = pcall(runLoop, fake, 6)
+	setSprint(false)
+	dbg("TRAVEL[%s] run %s in %.1fs | %s", tag, (ok and reached) and "arrived" or "FAILED", os.clock() - started, snap())
+	return ok and reached == true
+end
+
+-- Re-applies the safe-zone position every frame for a while, so the server keeps seeing
+-- you there even after it pulls you back. `holdId` changes to cancel it.
+local holdId = 0
+local function holdSafe(cf, seconds)
+	holdId += 1
+	local mine = holdId
+	local goal = cf.Position
+	local stopAt = os.clock() + seconds
+	local resets = 0
+	while holdId == mine and os.clock() < stopAt and farmActive() do
+		local char, _, root = getCharacter()
+		if not root then break end
+		if (root.Position - goal).Magnitude > 6 then
+			root.AssemblyLinearVelocity = Vector3.zero
+			char:PivotTo(cf)
+			resets += 1
+		end
+		RunService.Heartbeat:Wait()
+	end
+	dbg("HOLD %s after %d re-teleports", holdId == mine and "finished" or "cancelled", resets)
+end
+
+-- Takes the fruit. The moment it leaves the folder (picked up) it travels to `safe`
+-- before the monster can hit you. Returns: pickedUp, travelWorked.
+local function grabFruit(target, safe)
+	stopMoving()
+
+	local grabbed, tpDone, tpOk = false, false, false
+	local holdStart = os.clock()
+	local _, _, root0 = getCharacter()
+	dbg("GRAB start: dist=%.1f maxActivation=%s hold=%.2f promptEnabled=%s", root0 and (root0.Position - target.pos).Magnitude or -1, tostring(target.prompt.MaxActivationDistance), target.prompt.HoldDuration or 0, tostring(target.prompt.Enabled))
+
+	local function secure(force)
+		if grabbed or (not force and not fruitGone(target)) then return end
+		grabbed = true
+		local pickupTime = os.clock()
+		if force then
+			dbg("GRAB early teleport %.2fs after the prompt was fired", pickupTime - holdStart)
+		else
+			dbg("GRAB fruit left the folder %.2fs after the grab began (new parent: %s)", pickupTime - holdStart, tostring(target.fruit.Parent))
+		end
+
+		-- watch for the game moving us / anchoring us after pickup
+		task.spawn(function()
+			local _, _, r = getCharacter()
+			local lastPos, lastAnch = r and r.Position, r and r.Anchored
+			while os.clock() - pickupTime < 5 do
+				task.wait()
+				local _, _, r2 = getCharacter()
+				if not r2 then break end
+				if lastPos and (r2.Position - lastPos).Magnitude > 40 then
+					dbg("JUMP %s -> %s (+%.2fs after pickup)", v3(lastPos), v3(r2.Position), os.clock() - pickupTime)
+				end
+				if lastAnch ~= nil and r2.Anchored ~= lastAnch then
+					dbg("ANCHORED changed to %s (+%.2fs after pickup)", tostring(r2.Anchored), os.clock() - pickupTime)
+				end
+				lastPos, lastAnch = r2.Position, r2.Anchored
+			end
+		end)
+
+		tpOk = travelTo(safe, "safe")
+		tpDone = true
+		if state.holdSafe and (state.tpMode or "Instant") ~= "Run" then
+			task.spawn(holdSafe, safe, 2.5)
+		end
+		dbg("NEARBY at pickup: %s", threats(target.pos))
+
+		-- does the game move us back afterwards?
+		local goal = safe.Position
+		task.spawn(function()
+			for _, after in ipairs({ 0.5, 1, 2, 3 }) do
+				task.wait(math.max(0, pickupTime + after - os.clock()))
+				local _, _, r = getCharacter()
+				dbg("CHECK +%.1fs after pickup: dist to safe=%s | %s", after, r and ("%.1f"):format((r.Position - goal).Magnitude) or "n/a", snap())
+			end
+		end)
+	end
+	local conn = target.fruit.AncestryChanged:Connect(secure)
+
+	local function waitForPickup(seconds)
+		local t = os.clock()
+		while not grabbed and os.clock() - t < seconds do
+			secure()
+			task.wait()
+		end
+	end
+
+	-- experiment: fire the prompt and teleport in the very next frame, without waiting for
+	-- the game to confirm the pickup (cuts out the ping delay)
+	local early = state.earlyTp == true and fireproximityprompt ~= nil
+	if early then
+		local delay = math.max(tonumber(state.tpDelay) or 0.1, 0)
+		dbg("GRAB early mode: firing the prompt, teleporting after %.2fs", delay)
+		pcall(fireproximityprompt, target.prompt)
+		task.wait(delay)
+		secure(true)
+		local t0 = os.clock()
+		while not fruitGone(target) and os.clock() - t0 < 1.5 do
+			task.wait()
+		end
+		if not fruitGone(target) then
+			dbg("GRAB early mode: the fruit never left the folder")
+			grabbed = false
+		end
+	end
+
+	-- 1) fire the prompt (instant; holding it did nothing in testing)
+	if not early and fireproximityprompt then
+		dbg("GRAB firing the prompt")
+		pcall(fireproximityprompt, target.prompt)
+		waitForPickup(1.5)
+	end
+	-- 2) fall back to holding it
+	if not grabbed and not early then
+		dbg("GRAB holding the prompt")
+		pcall(function()
+			target.prompt:InputHoldBegin()
+			waitForPickup((target.prompt.HoldDuration or 0) + 0.3)
+			target.prompt:InputHoldEnd()
+		end)
+		waitForPickup(1.5)
+	end
+
+	conn:Disconnect()
+	local t = os.clock()
+	while grabbed and not tpDone and os.clock() - t < 45 do
+		task.wait()
+	end
+	if not grabbed then
+		dbg("GRAB FAILED: the fruit never left the folder (promptEnabled=%s)", tostring(target.prompt.Enabled))
+	end
+	return grabbed, tpOk
+end
+
+-- did the fruit we took come back? (same instance, or a same-named one on the same spot)
+local function fruitBack(target)
+	if target.fruit.Parent == target.folder then
+		return true, "the same fruit is back in the folder"
+	end
+	for _, f in ipairs(target.folder:GetChildren()) do
+		if f.Name == target.fruit.Name then
+			local prompt = getStealPrompt(f)
+			if prompt and (promptPosition(prompt, f) - target.pos).Magnitude < 4 then
+				return true, "a new " .. f.Name .. " appeared on the same spot"
+			end
+		end
+	end
+	return false
+end
+
+-- SpawnLocation isn't loaded when you're far from it (StreamingEnabled), so its position
+-- is remembered the first time it's seen and saved for next time.
+local function updateSpawnCache()
+	local spawn = workspace:FindFirstChild("SpawnLocation")
+	if not spawn then return end
+	local pos
+	if spawn:IsA("BasePart") then
+		pos = spawn.Position + Vector3.new(0, spawn.Size.Y / 2 + 3, 0)
+	else
+		pos = spawn:GetPivot().Position + Vector3.new(0, 3, 0)
+	end
+	if not state.spawnPos or (state.spawnPos - pos).Magnitude > 1 then
+		state.spawnPos = pos
+		saveSettings()
+	end
+end
+
+local function safezoneCFrame()
+	updateSpawnCache()
+	return state.spawnPos and CFrame.new(state.spawnPos) or nil
+end
+
+local stolenCount, failedCount, tripCount = 0, 0, 0
+local consecFails, MAX_CONSEC_FAILS = 0, 5
+local IDLE_TO_SPAWN = 10 -- seconds with no fruit before going to the safe zone
+local idleSince, idleParked = nil, false
+local stopWatch
+
+local function farmTripBody()
+	local _, hum0, root = getCharacter()
+	if not root then
+		setFarmStatus("Waiting for your character")
+		task.wait(1)
+		return
+	end
+
+	local target = pickTarget(root)
+	if not target then
+		farmBusy = false
+		idleSince = idleSince or os.clock()
+		local idleFor = os.clock() - idleSince
+		if not idleParked and idleFor >= IDLE_TO_SPAWN then
+			local safeCf = safezoneCFrame()
+			if safeCf then
+				idleParked = true
+				if (root.Position - safeCf.Position).Magnitude > 15 then
+					dbg("IDLE %.0fs with no fruit: going to the safe zone", idleFor)
+					travelTo(safeCf, "idle")
+				end
+			end
+		end
+		if idleParked then
+			setFarmStatus("No fruit: waiting at spawn (stolen " .. stolenCount .. ", failed " .. failedCount .. ")")
+		else
+			setFarmStatus("Waiting for a selected fruit (stolen " .. stolenCount .. ", failed " .. failedCount .. ")")
+		end
+		return
+	end
+	idleSince, idleParked = nil, false
+
+	farmBusy = true
+	local home = root.CFrame -- where the trip started
+	local safe = safezoneCFrame()
+	if not safe then
+		setFarmStatus("Spawn position unknown: go near spawn once")
+		dbg("TRIP aborted: spawn position unknown")
+		task.wait(2)
+		return
+	end
+
+	tripCount += 1
+	if stopWatch then stopWatch() end
+	tripSignals.delivered, tripSignals.caught = false, false
+	stopWatch = watchRemotes()
+	local label = target.fruit.Name .. " (" .. target.rarity .. (target.xp and (", " .. math.floor(target.xp) .. " XP") or "") .. ")"
+	local liveSpawn = workspace:FindFirstChild("SpawnLocation")
+	dbg("---- TRIP #%d: %s promptPos=%s dist=%.0f hold=%.2f maxActivation=%s lineOfSight=%s", tripCount, label, v3(target.pos), target.dist, target.prompt.HoldDuration or 0, tostring(target.prompt.MaxActivationDistance), tostring(target.prompt.RequiresLineOfSight))
+	dbg("  safe=%s liveSpawn=%s home=%s streaming=%s", v3(safe.Position), liveSpawn and v3(liveSpawn.Position) or "not loaded", v3(home.Position), tostring(workspace.StreamingEnabled))
+	dbg("  %s", snap())
+
+	setFarmStatus("Running to " .. label .. " (speed " .. math.floor(hum0.WalkSpeed) .. ")")
+	local stopDist = math.max(4, (target.prompt.MaxActivationDistance or 10) * 0.8)
+
+	local walkStart = os.clock()
+	local reached = walkTo(target, stopDist)
+	local _, _, rw = getCharacter()
+	dbg("WALK %s in %.1fs (stop distance %.1f, final distance %.1f, height gap %.1f) | %s", reached and "reached the fruit" or "FAILED", os.clock() - walkStart, stopDist, rw and (rw.Position - target.pos).Magnitude or -1, rw and (target.pos.Y - rw.Position.Y) or 0, snap())
+	if not reached then
+		if farmActive() then
+			cooldown[target.key] = os.clock() + 10
+			setFarmStatus("Couldn't reach " .. label .. ", skipping")
+		end
+		stopMoving()
+		return
+	end
+
+	setFarmStatus("Stealing " .. label)
+	local grabbed, tpOk = grabFruit(target, safe)
+	if not grabbed then
+		cooldown[target.key] = os.clock() + RETRY_COOLDOWN
+		failedCount += 1
+		setFarmStatus("Couldn't grab " .. label .. ", skipping")
+		return
+	end
+
+	-- picked up (grabFruit already teleported us to safety); now see whether it stuck
+	task.spawn(function() -- keep the fruit's area loaded so we can see if it comes back
+		pcall(function() player:RequestStreamAroundAsync(target.pos) end)
+	end)
+	if tpOk then
+		setFarmStatus("Picked up " .. label .. ", in the safezone")
+	else
+		warn("[VintHub] teleport to spawn failed or was undone by the game")
+		setFarmStatus("Picked up " .. label .. " but the teleport to spawn FAILED")
+	end
+
+	local failed, why = false, nil
+	local t = os.clock()
+	local lastSample = 0
+	while os.clock() - t < FAIL_WINDOW do
+		if not farmActive() then break end
+		if tripSignals.delivered then
+			dbg("WINDOW FruitDelivered received after %.2fs -> success", os.clock() - t)
+			break
+		end
+		if tripSignals.caught then
+			failed, why = true, "PlayerCaught"
+			dbg("WINDOW PlayerCaught received after %.2fs -> failed", os.clock() - t)
+			break
+		end
+		local back, reason = fruitBack(target)
+		if back then
+			failed, why = true, reason
+			dbg("WINDOW fruit came back after %.2fs: %s", os.clock() - t, tostring(reason))
+			break
+		end
+		if os.clock() - lastSample >= 0.5 then
+			lastSample = os.clock()
+			dbg("WINDOW %.1fs | %s", os.clock() - t, snap())
+		end
+		task.wait(0.05)
+	end
+
+	if failed then
+		cooldown[target.key] = os.clock() + RETRY_COOLDOWN
+		failedCount += 1
+		setFarmStatus("Lost " .. label .. " (it came back)")
+		dbg("RESULT: FAILED (stolen=%d failed=%d)", stolenCount, failedCount)
+	else
+		stolenCount += 1
+		setFarmStatus("Stole " .. label)
+		dbg("RESULT: stolen (stolen=%d failed=%d)", stolenCount, failedCount)
+		consecFails = 0
+		announce("Stole " .. label)
+	end
+
+	-- back to where the trip started, then on to the next fruit
+	holdId += 1 -- stop any "keep teleporting" before going home
+	travelTo(home, "home")
+	task.wait(0.5)
+end
+
+local function farmTrip()
+	local _, hum = getCharacter()
+	local conn = hum and hum.HealthChanged:Connect(function(h)
+		if farmBusy then dbg("HP changed to %.0f", h) end
+	end)
+	local ok, err = pcall(farmTripBody)
+	if conn then conn:Disconnect() end
+	if stopWatch then stopWatch() stopWatch = nil end
+	if not ok then
+		dbg("ERROR: %s", tostring(err))
+		flushDebug(true)
+		error(err)
+	end
+	flushDebug()
+end
+
+-- multi-select dropdown (same layout as the roller's)
+fruitDropdown = FarmTab:Dropdown({
+	Title = "Fruit rarity",
+	Desc = "Steals these rarities, rarest first",
+	Values = (function()
+		local values = { SELECT_ALL, CLEAR_ALL }
+		for _, n in ipairs(FRUIT_RARITIES) do table.insert(values, n) end
+		return values
+	end)(),
+	Value = fruitSelected(),
+	Multi = true,
+	AllowNone = true,
+	Callback = function(chosen)
+		if building or applyingFruit then return end
+
+		local picked = {}
+		if type(chosen) == "table" then
+			for k, v in pairs(chosen) do
+				if type(v) == "string" then
+					picked[v] = true
+				elseif v == true and type(k) == "string" then
+					picked[k] = true
+				end
+			end
+		elseif type(chosen) == "string" then
+			picked[chosen] = true
+		end
+
+		local special = picked[SELECT_ALL] or picked[CLEAR_ALL]
+		table.clear(state.fruitTargets)
+		if picked[SELECT_ALL] then
+			for _, n in ipairs(FRUIT_RARITIES) do state.fruitTargets[n] = true end
+		elseif not picked[CLEAR_ALL] then
+			for n in pairs(picked) do
+				if table.find(FRUIT_RARITIES, n) then state.fruitTargets[n] = true end
+			end
+		end
+		saveSettings()
+
+		if special then
+			applyingFruit = true
+			pcall(function() fruitDropdown:Select(fruitSelected()) end)
+			applyingFruit = false
+		end
+	end,
+})
+
+FarmTab:Input({
+	Title = "Minimum XP",
+	Desc = "Only steals fruits worth at least this much XP, highest first. 0 = any XP",
+	Value = tostring(state.minXp or 0),
+	Placeholder = "e.g. 100000",
+	Callback = function(text)
+		if building then return end
+		local n = tonumber((tostring(text):gsub("[,%s]", ""))) or 0
+		state.minXp = math.max(0, n)
+		saveSettings()
+		dbg("minimum XP set to %s", tostring(state.minXp))
+	end,
+})
+
+FarmTab:Toggle({
+	Title = "Hold Shift while running",
+	Desc = "Turn off if your game doesn't sprint on Shift",
+	Value = state.sprintW,
+	Callback = function(on)
+		if building then return end
+		state.sprintW = on
+		saveSettings()
+	end,
+})
+
+FarmTab:Toggle({
+	Title = "Keep teleporting after pickup",
+	Desc = "Experiment: re-applies the safe-zone position every frame for 2.5s",
+	Value = state.holdSafe == true,
+	Callback = function(on)
+		if building then return end
+		state.holdSafe = on
+		saveSettings()
+		dbg("keep-teleporting set to %s", tostring(on))
+	end,
+})
+
+FarmTab:Toggle({
+	Title = "Teleport as it fires",
+	Desc = "Teleports right after firing the prompt, not after the game confirms (recommended)",
+	Value = state.earlyTp == true,
+	Callback = function(on)
+		if building then return end
+		state.earlyTp = on
+		saveSettings()
+		dbg("early teleport set to %s", tostring(on))
+	end,
+})
+
+FarmTab:Dropdown({
+	Title = "Teleport delay after firing",
+	Desc = "Seconds. About 0.1 beats the game's pull-back; try 0.05 or 0.15 if steals fail",
+	Values = { "0.00", "0.05", "0.10", "0.15", "0.20" },
+	Value = (function()
+		local label = string.format("%.2f", tonumber(state.tpDelay) or 0.1)
+		return table.find({ "0.00", "0.05", "0.10", "0.15", "0.20" }, label) and label or "0.10"
+	end)(),
+	Multi = false,
+	AllowNone = false,
+	Callback = function(choice)
+		if building then return end
+		if type(choice) == "table" then choice = choice.Title or choice[1] end
+		local n = tonumber(choice)
+		if n then
+			state.tpDelay = n
+			saveSettings()
+			dbg("teleport delay set to %.2f", n)
+		end
+	end,
+})
+
+FarmTab:Dropdown({
+	Title = "Safe-zone travel",
+	Desc = "Instant = teleport, Hops = short jumps, Run = run there",
+	Values = { "Instant", "Hops", "Run" },
+	Value = state.tpMode or "Instant",
+	Multi = false,
+	AllowNone = false,
+	Callback = function(choice)
+		if building then return end
+		if type(choice) == "table" then choice = choice.Title or choice[1] end
+		if choice == "Instant" or choice == "Hops" or choice == "Run" then
+			state.tpMode = choice
+			saveSettings()
+			dbg("travel mode set to %s", choice)
+		end
+	end,
+})
+
+farmToggle = FarmTab:Toggle({
+	Title = "Auto Steal Fruits",
+	Desc = "Walks to the rarest selected fruit and steals it",
+	Value = false,
+	Callback = function(on)
+		if building or on == state.farm then return end
+
+		if on then
+			local why
+			if #fruitSelected() == 0 then
+				why = "Pick a fruit rarity first"
+			elseif not getFruitFolder() then
+				why = "Fruits folder not found"
+			elseif not safezoneCFrame() then
+				why = "Go near spawn once so it can be remembered"
+			end
+			if why then
+				notify("VintHub", why)
+				setFarmStatus(why)
+				pcall(function() farmToggle:Set(false) end)
+				return
+			end
+			state.farm = true
+			consecFails = 0
+			idleSince, idleParked = nil, false
+			setFarmStatus("Starting...")
+		else
+			state.farm = false
+			farmBusy = false
+			setSprint(false)
+			stopMoving()
+			setFarmStatus("Stopped (stolen " .. stolenCount .. ", failed " .. failedCount .. ")")
+		end
+	end,
+})
+
+farmPara = FarmTab:Paragraph({
+	Title = "Farm status",
+	Desc = "Idle",
+})
+
+FarmTab:Toggle({
+	Title = "Debug log",
+	Desc = "Records what the farm does, so problems can be diagnosed",
+	Value = state.debug ~= false,
+	Callback = function(on)
+		if building then return end
+		debugOn = on
+		state.debug = on
+		saveSettings()
+	end,
+})
+
+FarmTab:Button({
+	Title = "Copy debug log",
+	Callback = function()
+		flushDebug(true)
+		local text = table.concat(debugLines, "\n")
+		if setclipboard then
+			pcall(setclipboard, text)
+			notify("Debug log", "Copied " .. #debugLines .. " lines")
+		else
+			print(text)
+			notify("Debug log", "No clipboard: printed to the console (F9)")
+		end
+	end,
+})
+
+FarmTab:Button({
+	Title = "Clear debug log",
+	Callback = function()
+		table.clear(debugLines)
+		debugDirty = true
+		notify("Debug log", "Cleared")
+	end,
+})
+
+dbg("script loaded. streaming=%s savedSpawn=%s", tostring(workspace.StreamingEnabled), v3(state.spawnPos))
+
+task.spawn(function()
+	while alive do
+		task.wait(0.4)
+		if not state.farm then
+			farmBusy = false
+			continue
+		end
+		local ok, why = pcall(farmTrip)
+		if not ok then
+			warn("[VintHub] farm error: " .. tostring(why))
+			state.farm = false
+			farmBusy = false
+			setFarmStatus("Error, see console (F9)")
+			pcall(function() farmToggle:Set(false) end)
+		end
+	end
+	farmBusy = false
+end)
+
 -- WEBHOOK TAB -----------------------------------------------------------
 local okWeb, errWeb = pcall(function()
 	local WebTab = Window:Tab({ Title = "Webhook", Icon = "send" })
@@ -470,22 +1546,16 @@ end
 -- ROLL LOOP
 -- Wanted pet on the pad: wait (and buy if Auto Buy is on). Otherwise: roll.
 ---------------------------------------------------------------------
-local function announce(message)
-	notify("VintHub", message)
-	if state.webhookAlerts and state.webhookUrl ~= "" then
-		task.spawn(function()
-			local ok, why = sendWebhook(player.Name .. ": " .. message)
-			if not ok then notify("Webhook", why) end
-		end)
-	end
-end
-
 task.spawn(function()
 	local foundId, sawPrompt, lastBuy = nil, false, 0
 	local idleSince = nil
 	local fails = 0
 
 	local function step()
+		if farmBusy then
+			setStatus("Paused while farming")
+			return
+		end
 		local plot = getMyPlot()
 		if not plot then
 			stopRolling("Couldn't find your plot")
