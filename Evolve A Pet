@@ -69,6 +69,7 @@ local state = {
 	tpMode = "Instant",  -- Instant / Hops / Run
 	debug = true,        -- farm debug log
 	scanText = "71.8588333, -56.6366653, -1.90959163e-05", -- where the farm looks for missed fruit
+	trace = false,       -- detailed walking trace in the debug log (not saved)
 	minXp = 0,           -- farm only steals fruits worth at least this much XP (0 = any)
 	spawnPos = nil,      -- remembered SpawnLocation position (saved)
 	webhookUrl = "",
@@ -603,7 +604,7 @@ local function dbg(fmt, ...)
 	local ok, text = pcall(string.format, fmt, ...)
 	if not ok then text = tostring(fmt) .. " (format error)" end
 	table.insert(debugLines, ("[%7.2f] %s"):format(os.clock() - debugStart, text))
-	if #debugLines > 800 then table.remove(debugLines, 1) end
+	if #debugLines > (state.trace and 3000 or 800) then table.remove(debugLines, 1) end
 	debugDirty = true
 end
 
@@ -858,6 +859,7 @@ local function runLoop(target, stopDist)
 	local stuckCount, nudgeUntil, nudgeDir = 0, 0, Vector3.zero
 	local closeSince
 	local moveDir = Vector3.zero
+	local lastTrace, lastTraceDist, lastTraceIndex = 0, nil, nil
 	local dest = groundOf(target)
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -873,8 +875,10 @@ local function runLoop(target, stopDist)
 
 	local function plan(from)
 		lastPlan = os.clock()
+		if state.trace then dbg("TRACE plan from %s to %s", v3(from), v3(dest)) end
 		if try(from, dest) then
 			pathState = "full"
+			if state.trace then dbg("TRACE plan -> full path, %d waypoints", #waypoints) end
 			return
 		end
 		-- a far target may be outside the loaded map: path to a point part of the way there
@@ -884,6 +888,7 @@ local function runLoop(target, stopDist)
 			local hit = workspace:Raycast(mid + Vector3.new(0, 80, 0), Vector3.new(0, -200, 0), rayParams)
 			if try(from, hit and hit.Position or mid) then
 				pathState = "partial"
+				if state.trace then dbg("TRACE plan -> partial path to %s, %d waypoints", v3(hit and hit.Position or mid), #waypoints) end
 				return
 			end
 		end
@@ -970,6 +975,32 @@ local function runLoop(target, stopDist)
 				end
 			end
 			moveDir = dir
+
+			-- WALK TRACE: 4 samples a second of what the character really does
+			if state.trace and os.clock() - lastTrace >= 0.25 then
+				lastTrace = os.clock()
+				local vel = root.AssemblyLinearVelocity
+				local flatVel = Vector3.new(vel.X, 0, vel.Z)
+				local speed = flatVel.Magnitude
+				local look = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+				local velDot = (speed > 1 and dir.Magnitude > 0) and flatVel.Unit:Dot(dir) or nil -- -1 = moving opposite to where it is steering
+				local faceDot = (speed > 1 and look.Magnitude > 0.01) and look.Unit:Dot(flatVel.Unit) or nil -- -1 = walking backwards
+				local toGoal = (dest - pos) * flatMask
+				local goalDot = (speed > 1 and toGoal.Magnitude > 0.1) and flatVel.Unit:Dot(toGoal.Unit) or nil -- -1 = running away from the fruit
+				local delta = lastTraceDist and (dist3 - lastTraceDist) or 0
+				lastTraceDist = dist3
+				local flag = ""
+				if goalDot and goalDot < -0.2 then flag = flag .. " AWAY-FROM-FRUIT" end
+				if faceDot and faceDot < -0.2 then flag = flag .. " FACING-BACKWARDS" end
+				if velDot and velDot < -0.2 then flag = flag .. " MOVING-AGAINST-STEERING" end
+				if index ~= lastTraceIndex then flag = flag .. " (waypoint " .. tostring(index) .. ")" end
+				lastTraceIndex = index
+				dbg("TRACE pos=%s spd=%.0f dist=%.0f(%+.0f) steer=(%.2f,%.2f) velDot=%s faceDot=%s goalDot=%s wp=%d/%d %s st=%s auto=%s nudge=%s%s",
+					v3(pos), speed, dist3, delta, dir.X, dir.Z,
+					velDot and ("%.2f"):format(velDot) or "-", faceDot and ("%.2f"):format(faceDot) or "-", goalDot and ("%.2f"):format(goalDot) or "-",
+					index, waypoints and #waypoints or 0, pathState, tostring(hum:GetState()):gsub("Enum.HumanoidStateType.", ""), tostring(hum.AutoRotate),
+					tostring(os.clock() < nudgeUntil), flag)
+			end
 
 			-- not making progress: jump, re-plan, and after that sidestep a little
 			if not lastPos or (pos - lastPos).Magnitude > 1 then
@@ -1725,6 +1756,17 @@ FarmTab:Toggle({
 		debugOn = on
 		state.debug = on
 		saveSettings()
+	end,
+})
+
+FarmTab:Toggle({
+	Title = "Walk trace",
+	Desc = "Logs how the character walks 4 times a second (heavy). Turn on, reproduce the walking problem, then Copy debug log",
+	Value = false,
+	Callback = function(on)
+		if building then return end
+		state.trace = on
+		dbg("walk trace set to %s", tostring(on))
 	end,
 })
 
