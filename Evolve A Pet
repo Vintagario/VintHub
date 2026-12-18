@@ -52,17 +52,18 @@ for i, n in ipairs(FRUIT_RARITIES) do FRUIT_RANK[n] = i end
 
 local state = {
 	targets = {},        -- [rarity] = true
-	autoRoll = false,    -- not saved, so it never starts spending on its own
+	autoRoll = false,    -- saved; turned back on after a rejoin
 	autoBuy = false,
 	antiAfk = true,
 	fruitTargets = {},   -- [rarity] = true
-	farm = false,        -- not saved, so it never starts walking on its own
+	farm = false,        -- saved; turned back on after a rejoin
 	earlyTp = true,      -- teleport right after firing the prompt
 	tpDelay = 0.1,       -- seconds to wait after firing before teleporting
 	sprintW = true,      -- farm walks by holding W + Shift
 	holdSafe = false,    -- keep re-teleporting after pickup (experiment)
 	tpMode = "Instant",  -- Instant / Hops / Run
 	debug = true,        -- farm debug log
+	scanText = "71.8588333, -56.6366653, -1.90959163e-05", -- where the farm looks for missed fruit
 	minXp = 0,           -- farm only steals fruits worth at least this much XP (0 = any)
 	spawnPos = nil,      -- remembered SpawnLocation position (saved)
 	webhookUrl = "",
@@ -76,6 +77,8 @@ local function fruitSelected()
 	end
 	return arr
 end
+
+local resume = { roll = false, farm = false } -- what was on when the settings were last saved
 
 local function loadSettings()
 	if not (isfile and readfile) then return end
@@ -95,6 +98,9 @@ local function loadSettings()
 		state.sprintW = data.sprintW ~= false
 		state.minXp = math.max(0, tonumber(data.minXp) or 0)
 		state.earlyTp = data.earlyTp ~= false
+		if type(data.scanText) == "string" and data.scanText ~= "" then state.scanText = data.scanText end
+		resume.roll = data.autoRoll == true
+		resume.farm = data.farm == true
 		state.holdSafe = data.holdSafe == true
 		state.debug = data.debug ~= false
 		if tonumber(data.tpDelay) and tonumber(data.tpDelay) >= 0 and tonumber(data.tpDelay) <= 0.5 then
@@ -134,6 +140,9 @@ local function saveSettings()
 			fruitRarities = fruitSelected(),
 			sprintW = state.sprintW,
 				minXp = state.minXp,
+				scanText = state.scanText,
+				autoRoll = state.autoRoll,
+				farm = state.farm,
 				earlyTp = state.earlyTp,
 				holdSafe = state.holdSafe,
 				tpDelay = state.tpDelay,
@@ -147,6 +156,8 @@ local function saveSettings()
 end
 
 loadSettings()
+state.sprintW = false  -- option removed
+state.holdSafe = false -- option removed
 
 local farmBusy = false -- true while a fruit trip is running (the roll loop waits)
 
@@ -361,6 +372,7 @@ end
 
 local function stopRolling(reason)
 	state.autoRoll = false
+	saveSettings()
 	setStatus(reason)
 	pcall(function() rollToggle:Set(false) end)
 end
@@ -380,6 +392,7 @@ rollToggle = Tab:Toggle({
 		end
 
 		state.autoRoll = on
+		saveSettings()
 		if on then
 			rolls = 0
 			setStatus("Rolling...")
@@ -771,13 +784,13 @@ local function runLoop(target, stopDist)
 	end)
 
 	local ok, result = pcall(function()
-		while farmActive() and target.fruit.Parent == target.folder and os.clock() - started < WALK_TIMEOUT do
+		while farmActive() and target.fruit.Parent == target.folder and os.clock() - started < (target.timeout or WALK_TIMEOUT) and not (target.abort and target.abort()) do
 			local char, hum, root = getCharacter()
 			if not root then return false end
 			local pos = root.Position
 			local dist3 = (pos - target.pos).Magnitude
 			-- the prompt's real range only shows once the fruit has streamed in (big fruits: 20-35, not 12)
-			local liveRange = target.prompt.MaxActivationDistance
+			local liveRange = target.prompt and target.prompt.MaxActivationDistance
 			local liveStop = (liveRange and liveRange > 0) and math.max(4, liveRange * 0.8) or stopDist
 			if dist3 <= liveStop then return true end
 
@@ -909,8 +922,8 @@ end
 -- How to get to the safe zone / back home:
 --   Instant = teleport, Hops = a few short jumps, Run = run there (slowest, most legit)
 local HOP_SIZE, HOP_DELAY = 150, 0.1
-local function travelTo(cf, tag)
-	local mode = state.tpMode or "Instant"
+local function travelTo(cf, tag, forceMode, extra)
+	local mode = forceMode or state.tpMode or "Instant"
 	if mode == "Instant" then return teleportTo(cf, tag) end
 
 	local goal = cf.Position
@@ -935,6 +948,7 @@ local function travelTo(cf, tag)
 	-- Run: a fake target with no parent, so the run loop never thinks it was taken
 	if state.sprintW then setSprint(true) end
 	local fake = { fruit = {}, folder = nil, pos = goal }
+	for k, v in pairs(extra or {}) do fake[k] = v end
 	local ok, reached = pcall(runLoop, fake, 6)
 	setSprint(false)
 	dbg("TRAVEL[%s] run %s in %.1fs | %s", tag, (ok and reached) and "arrived" or "FAILED", os.clock() - started, snap())
@@ -1119,6 +1133,21 @@ local IDLE_TO_SPAWN = 10 -- seconds with no fruit before going to the safe zone
 local idleSince, idleParked = nil, false
 local stopWatch
 
+-- reads the first 3 numbers of "x, y, z" (or a pasted CFrame). The height follows the spawn
+-- unless the pasted y is close to it, so a point from another place can't send you into the void.
+local function scanPoint(spawnPos)
+	local nums = {}
+	for n in tostring(state.scanText or ""):gmatch("[-+]?%d+%.?%d*[eE]?[-+]?%d*") do
+		local v = tonumber(n)
+		if v then table.insert(nums, v) end
+		if #nums == 3 then break end
+	end
+	if #nums < 3 then return nil end
+	local y = nums[2]
+	if not spawnPos or math.abs(y - spawnPos.Y) > 200 then y = spawnPos and spawnPos.Y or y end
+	return Vector3.new(nums[1], y, nums[3])
+end
+
 local function farmTripBody()
 	local _, hum0, root = getCharacter()
 	if not root then
@@ -1131,15 +1160,38 @@ local function farmTripBody()
 	if not target then
 		farmBusy = false
 		idleSince = idleSince or os.clock()
-		local idleFor = os.clock() - idleSince
-		if not idleParked and idleFor >= IDLE_TO_SPAWN then
+		if os.clock() - idleSince >= IDLE_TO_SPAWN then
 			local safeCf = safezoneCFrame()
 			if safeCf then
-				idleParked = true
-				if (root.Position - safeCf.Position).Magnitude > 15 then
-					dbg("IDLE %.0fs with no fruit: going to the safe zone", idleFor)
-					travelTo(safeCf, "idle")
+				-- run to the scan point to look for fruit the game hasn't loaded, then back to spawn.
+				-- Both are runs (a teleport there gets pulled back). Either stops the moment a fruit shows up.
+				local lastCheck = 0
+				local function foundFruit()
+					if os.clock() - lastCheck < 0.25 then return false end
+					lastCheck = os.clock()
+					local _, _, r = getCharacter()
+					return r ~= nil and pickTarget(r) ~= nil
 				end
+				local extra = { timeout = 90, abort = foundFruit }
+
+				local scan = scanPoint(safeCf.Position)
+				if scan and (root.Position - scan).Magnitude > 15 then
+					dbg("IDLE: no fruit for %.0fs, running to the scan point %s", os.clock() - idleSince, v3(scan))
+					setFarmStatus("No fruit: scanning the area")
+					travelTo(CFrame.new(scan), "scan", "Run", extra)
+				end
+
+				local _, _, r2 = getCharacter()
+				if r2 and not foundFruit() and not pickTarget(r2) and state.farm then
+					if (r2.Position - safeCf.Position).Magnitude > 15 then
+						dbg("IDLE: nothing found, running back to the safe zone")
+						setFarmStatus("No fruit: running back to spawn")
+						travelTo(safeCf, "idle", "Run", extra)
+					end
+					idleParked = true
+				end
+				idleSince = os.clock() -- wait another IDLE_TO_SPAWN before the next scan
+				return
 			end
 		end
 		if idleParked then
@@ -1330,26 +1382,16 @@ FarmTab:Input({
 	end,
 })
 
-FarmTab:Toggle({
-	Title = "Hold Shift while running",
-	Desc = "Turn off if your game doesn't sprint on Shift",
-	Value = state.sprintW,
-	Callback = function(on)
+FarmTab:Input({
+	Title = "Scan point",
+	Desc = "When no fruit is found for 10s it runs here to look for missed fruit, then back to spawn. Paste x, y, z or a CFrame",
+	Value = state.scanText or "",
+	Placeholder = "x, y, z",
+	Callback = function(text)
 		if building then return end
-		state.sprintW = on
+		state.scanText = tostring(text or "")
 		saveSettings()
-	end,
-})
-
-FarmTab:Toggle({
-	Title = "Keep teleporting after pickup",
-	Desc = "Experiment: re-applies the safe-zone position every frame for 2.5s",
-	Value = state.holdSafe == true,
-	Callback = function(on)
-		if building then return end
-		state.holdSafe = on
-		saveSettings()
-		dbg("keep-teleporting set to %s", tostring(on))
+		dbg("scan point set to %s", state.scanText)
 	end,
 })
 
@@ -1428,11 +1470,13 @@ farmToggle = FarmTab:Toggle({
 				return
 			end
 			state.farm = true
+			saveSettings()
 			consecFails = 0
 			idleSince, idleParked = nil, false
 			setFarmStatus("Starting...")
 		else
 			state.farm = false
+			saveSettings()
 			farmBusy = false
 			setSprint(false)
 			stopMoving()
@@ -1650,4 +1694,20 @@ pcall(function() Window:SelectTab(1) end)
 
 building = false
 notify("VintHub", "Loaded")
+
+-- turn Auto Roll / Auto Steal back on if they were on before the rejoin
+if resume.roll or resume.farm then
+	task.spawn(function()
+		local char = player.Character or player.CharacterAdded:Wait()
+		pcall(function() char:WaitForChild("HumanoidRootPart", 15) end)
+		task.wait(4) -- let the map and your plot finish loading
+		if not alive then return end
+		if resume.roll and not state.autoRoll then
+			pcall(function() rollToggle:Set(true) end)
+		end
+		if resume.farm and not state.farm then
+			pcall(function() farmToggle:Set(true) end)
+		end
+	end)
+end
 if state.antiAfk then task.spawn(sendInput) end
