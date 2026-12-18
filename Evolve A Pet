@@ -1179,6 +1179,10 @@ local function farmTripBody()
 					dbg("IDLE: no fruit for %.0fs, running to the scan point %s", os.clock() - idleSince, v3(scan))
 					setFarmStatus("No fruit: scanning the area")
 					travelTo(CFrame.new(scan), "scan", "Run", extra)
+				elseif not scan then
+					dbg("IDLE: scan point '%s' could not be read (need x, y, z), skipping the scan", tostring(state.scanText))
+				else
+					dbg("IDLE: already within 15 studs of the scan point %s, skipping the scan (you are at %s)", v3(scan), v3(root.Position))
 				end
 
 				local _, _, r2 = getCharacter()
@@ -1382,7 +1386,8 @@ FarmTab:Input({
 	end,
 })
 
-FarmTab:Input({
+local scanInput
+scanInput = FarmTab:Input({
 	Title = "Scan point",
 	Desc = "When no fruit is found for 10s it runs here to look for missed fruit, then back to spawn. Paste x, y, z or a CFrame",
 	Value = state.scanText or "",
@@ -1392,6 +1397,24 @@ FarmTab:Input({
 		state.scanText = tostring(text or "")
 		saveSettings()
 		dbg("scan point set to %s", state.scanText)
+	end,
+})
+
+FarmTab:Button({
+	Title = "Set scan point here",
+	Desc = "Uses where you are standing right now as the scan end point",
+	Callback = function()
+		local _, _, root = getCharacter()
+		if not root then
+			notify("Scan point", "Character not found")
+			return
+		end
+		local p = root.Position
+		state.scanText = string.format("%.1f, %.1f, %.1f", p.X, p.Y, p.Z)
+		saveSettings()
+		pcall(function() scanInput:Set(state.scanText) end)
+		dbg("scan point set here: %s", state.scanText)
+		notify("Scan point", "Saved: " .. state.scanText)
 	end,
 })
 
