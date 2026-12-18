@@ -1131,12 +1131,19 @@ local function grabFruit(target, safe, useTp)
 		if useTp then
 			tpOk = travelTo(safe, "safe", "Instant")
 		else
-			-- outrun it: run to the safe zone (stops if the game already settled the steal)
-			tpOk = travelTo(safe, "safe", "Run", {
-				timeout = 60,
-				abort = function() return tripSignals.delivered or tripSignals.caught end,
-			})
-			tpOk = tripSignals.delivered or tpOk
+			-- outrun it: run all the way to the spawn point before anything else happens
+			-- (the next fruit only starts once we are there, whatever the game said meanwhile)
+			for attempt = 1, 3 do
+				tpOk = travelTo(safe, "safe", "Run", { timeout = 90 })
+				local _, _, r = getCharacter()
+				if not farmActive() then break end
+				if r and (r.Position - safe.Position).Magnitude <= 15 then
+					tpOk = true
+					break
+				end
+				dbg("RUN to spawn attempt %d ended %.0f studs short, trying again", attempt, r and (r.Position - safe.Position).Magnitude or -1)
+				tpOk = false
+			end
 		end
 		tpDone = true
 		if state.holdSafe and (state.tpMode or "Instant") ~= "Run" then
@@ -1202,7 +1209,7 @@ local function grabFruit(target, safe, useTp)
 
 	conn:Disconnect()
 	local t = os.clock()
-	while grabbed and not tpDone and os.clock() - t < 75 do
+	while grabbed and not tpDone and os.clock() - t < 200 do
 		task.wait()
 	end
 	if not grabbed then
