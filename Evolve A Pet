@@ -951,7 +951,22 @@ local function runLoop(target, stopDist)
 
 			local aim = dest
 			if waypoints then
-				while waypoints[index] and ((pos - waypoints[index].Position) * flatMask).Magnitude < 3 do
+				-- A waypoint counts as reached when we are near it OR have already run past it. At sprint
+				-- speed the character covers ~3+ studs a frame, so a plain "within 3 studs" test can be
+				-- skipped over, which then steers it BACK to the missed waypoint (the back-and-forth).
+				local reachRadius = math.max(3, (hum.WalkSpeed or 16) * 0.06)
+				while waypoints[index] do
+					local wpPos = waypoints[index].Position
+					local off = (pos - wpPos) * flatMask
+					local close = off.Magnitude < reachRadius
+					local passed = false
+					local nxt = waypoints[index + 1]
+					if nxt and off.Magnitude < 25 then
+						local seg = (nxt.Position - wpPos) * flatMask
+						if seg.Magnitude > 0.1 and off:Dot(seg.Unit) > 0 then passed = true end
+					end
+					if not (close or passed) then break end
+					if waypoints[index].Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
 					index += 1
 				end
 				local wp = waypoints[index]
