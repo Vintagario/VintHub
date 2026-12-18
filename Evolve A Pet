@@ -63,7 +63,7 @@ local state = {
 	mutTargets = {},     -- [mutation] = true: stolen even when under Minimum XP
 	farm = false,        -- saved; turned back on after a rejoin
 	earlyTp = true,      -- teleport right after firing the prompt
-	tpDelay = 0.1,       -- seconds to wait after firing before teleporting
+	tpDelay = 0.0,       -- seconds to wait after firing before teleporting
 	sprintW = true,      -- farm walks by holding W + Shift
 	holdSafe = false,    -- keep re-teleporting after pickup (experiment)
 	tpMode = "Instant",  -- Instant / Hops / Run
@@ -702,6 +702,7 @@ do
 		table.sort(ZONES)
 	end
 	if #ZONES == 0 then ZONES = { "Galaxy", "Heaven", "Ice", "Jungle", "Ocean", "Sand", "Volcano" } end
+	if not table.find(ZONES, "Grass") then table.insert(ZONES, 1, "Grass") end
 	dbg("areas: %s", table.concat(ZONES, ", "))
 end
 
@@ -889,11 +890,25 @@ local function runLoop(target, stopDist)
 		waypoints, pathState = nil, "none"
 	end
 
+	local _, hum0 = getCharacter()
+	local prevAutoRotate = hum0 and hum0.AutoRotate
+	if hum0 then hum0.AutoRotate = true end
+
 	pcall(function() RunService:UnbindFromRenderStep(MOVE_BIND) end)
 	RunService:BindToRenderStep(MOVE_BIND, Enum.RenderPriority.Input.Value + 1, function()
 		if moveDir.Magnitude == 0 then return end
-		local _, hum = getCharacter()
-		if hum then hum:Move(moveDir, false) end
+		local _, hum, root = getCharacter()
+		if not hum then return end
+		hum:Move(moveDir, false)
+		-- some games stop the character turning on its own (it then walks backwards or sideways),
+		-- so turn the body (never the camera) towards where it is going
+		if root and not root.Anchored then
+			local flatLook = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+			local want = Vector3.new(moveDir.X, 0, moveDir.Z)
+			if want.Magnitude > 0.01 and (flatLook.Magnitude < 0.01 or flatLook.Unit:Dot(want.Unit) < 0.95) then
+				root.CFrame = root.CFrame:Lerp(CFrame.lookAt(root.Position, root.Position + want), 0.4)
+			end
+		end
 	end)
 
 	local ok, result = pcall(function()
@@ -986,7 +1001,10 @@ local function runLoop(target, stopDist)
 	moveDir = Vector3.zero
 	pcall(function() RunService:UnbindFromRenderStep(MOVE_BIND) end)
 	local _, hum = getCharacter()
-	if hum then hum:Move(Vector3.zero, false) end
+	if hum then
+		hum:Move(Vector3.zero, false)
+		if prevAutoRotate ~= nil then hum.AutoRotate = prevAutoRotate end
+	end
 	if not ok then error(result) end
 	return result
 end
@@ -1175,7 +1193,7 @@ local function grabFruit(target, safe, useTp)
 	-- the game to confirm the pickup (cuts out the ping delay)
 	local early = useTp and state.earlyTp == true and fireproximityprompt ~= nil
 	if early then
-		local delay = math.max(tonumber(state.tpDelay) or 0.1, 0)
+		local delay = math.max(tonumber(state.tpDelay) or 0, 0)
 		dbg("GRAB early mode: firing the prompt, teleporting after %.2fs", delay)
 		pcall(fireproximityprompt, target.prompt)
 		task.wait(delay)
@@ -1277,7 +1295,32 @@ local function scanPoint(spawnPos)
 	return Vector3.new(nums[1], y, nums[3])
 end
 
+-- after being caught the character stays ragdolled for a moment (Physics / Freefall, even a few
+-- studs underground). Walking then does nothing useful and the position saved as "home" is wrong,
+-- so wait until it is standing again.
+local function waitUntilStanding(maxWait)
+	local started = os.clock()
+	local nudged = false
+	while farmActive() and os.clock() - started < maxWait do
+		local _, hum, r = getCharacter()
+		if not (hum and r) then return end
+		local st = hum:GetState()
+		local down = r.Anchored
+			or st == Enum.HumanoidStateType.Physics
+			or st == Enum.HumanoidStateType.Freefall
+			or st == Enum.HumanoidStateType.FallingDown
+			or st == Enum.HumanoidStateType.Ragdoll
+		if not down then return end
+		if not nudged and os.clock() - started > 1.5 then
+			nudged = true
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+		end
+		task.wait(0.1)
+	end
+end
+
 local function farmTripBody()
+	waitUntilStanding(4)
 	local _, hum0, root = getCharacter()
 	if not root then
 		setFarmStatus("Waiting for your character")
@@ -1612,11 +1655,11 @@ FarmTab:Toggle({
 
 FarmTab:Dropdown({
 	Title = "Teleport delay after firing",
-	Desc = "Seconds. About 0.1 beats the game's pull-back; try 0.05 or 0.15 if steals fail",
-	Values = { "0.00", "0.05", "0.10", "0.15", "0.20" },
+	Desc = "Seconds to wait after firing before teleporting. 0.00 has worked best in testing",
+	Values = { "0.00", "0.05", "0.08", "0.10", "0.12", "0.15", "0.20" },
 	Value = (function()
-		local label = string.format("%.2f", tonumber(state.tpDelay) or 0.1)
-		return table.find({ "0.00", "0.05", "0.10", "0.15", "0.20" }, label) and label or "0.10"
+		local label = string.format("%.2f", tonumber(state.tpDelay) or 0)
+		return table.find({ "0.00", "0.05", "0.08", "0.10", "0.12", "0.15", "0.20" }, label) and label or "0.00"
 	end)(),
 	Multi = false,
 	AllowNone = false,
