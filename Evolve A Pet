@@ -47,6 +47,9 @@ local FRUIT_RARITIES = {
 	"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic",
 	"Cosmic", "Secret", "Eternal", "Divine",
 }
+-- mutation names, rarest first (filled in once the game data is read, see MUTATIONS below)
+local MUT_LIST, MUT_RANK = {}, {}
+
 local FRUIT_RANK = {}
 for i, n in ipairs(FRUIT_RARITIES) do FRUIT_RANK[n] = i end
 
@@ -55,7 +58,7 @@ local state = {
 	autoRoll = false,    -- saved; turned back on after a rejoin
 	autoBuy = false,
 	antiAfk = true,
-	fruitTargets = {},   -- [rarity] = true
+	mutTargets = {},     -- [mutation] = true: stolen even when under Minimum XP
 	farm = false,        -- saved; turned back on after a rejoin
 	earlyTp = true,      -- teleport right after firing the prompt
 	tpDelay = 0.1,       -- seconds to wait after firing before teleporting
@@ -70,10 +73,10 @@ local state = {
 	webhookAlerts = true,
 }
 
-local function fruitSelected()
+local function mutSelected()
 	local arr = {}
-	for _, n in ipairs(FRUIT_RARITIES) do
-		if state.fruitTargets[n] then table.insert(arr, n) end
+	for _, n in ipairs(MUT_LIST) do
+		if state.mutTargets[n] then table.insert(arr, n) end
 	end
 	return arr
 end
@@ -112,9 +115,9 @@ local function loadSettings()
 		if type(data.spawnPos) == "table" and tonumber(data.spawnPos.x) and tonumber(data.spawnPos.y) and tonumber(data.spawnPos.z) then
 			state.spawnPos = Vector3.new(data.spawnPos.x, data.spawnPos.y, data.spawnPos.z)
 		end
-		if type(data.fruitRarities) == "table" then
-			for _, name in ipairs(data.fruitRarities) do
-				if table.find(FRUIT_RARITIES, name) then state.fruitTargets[name] = true end
+		if type(data.fruitMutations) == "table" then
+			for _, name in ipairs(data.fruitMutations) do
+				if type(name) == "string" then state.mutTargets[name] = true end
 			end
 		end
 		if type(data.webhookUrl) == "string" then state.webhookUrl = data.webhookUrl end
@@ -137,7 +140,7 @@ local function saveSettings()
 			targets = selectedList(),
 			autoBuy = state.autoBuy,
 			antiAfk = state.antiAfk,
-			fruitRarities = fruitSelected(),
+			fruitMutations = mutSelected(),
 			sprintW = state.sprintW,
 				minXp = state.minXp,
 				scanText = state.scanText,
@@ -518,8 +521,8 @@ local RETRY_COOLDOWN = 20    -- don't retry a failed fruit for this long
 
 local FarmTab = Window:Tab({ Title = "Farm", Icon = "sprout" })
 local farmPara, farmToggle
-local fruitDropdown
-local applyingFruit = false
+local mutDropdown
+local applyingMut = false
 local cooldown = {}
 
 local function setFarmStatus(text)
@@ -669,37 +672,114 @@ local function fruitXp(fruit)
 	return nil
 end
 
--- best fruit: highest XP first (then rarity, then distance). Fruits under Minimum XP are skipped.
+-- MUTATIONS: names rarest first. Weather ones come from GameData.Mutations (by multiplier),
+-- then spawn mutations such as Golden from GameData.PetMutations.
+do
+	local function load(path)
+		local ok, t = pcall(function() return require(path) end)
+		return (ok and type(t) == "table") and t or nil
+	end
+	local function sortedEntries(tbl, skip)
+		local list = {}
+		for name, e in pairs(tbl or {}) do
+			if type(name) == "string" and name ~= "None" and name ~= "Normal" and not skip[name] then
+				local mult, chance = 0, 100
+				if type(e) == "table" then
+					mult = tonumber(e.Multiplier) or tonumber(e.IncomeMultiplier) or 0
+					chance = tonumber(e.Chance) or 100
+				end
+				table.insert(list, { name = name, mult = mult, chance = chance })
+			end
+		end
+		table.sort(list, function(a, b)
+			if a.mult ~= b.mult then return a.mult > b.mult end
+			if a.chance ~= b.chance then return a.chance < b.chance end
+			return a.name < b.name
+		end)
+		return list
+	end
+
+	local seen = {}
+	local gameData = ReplicatedStorage:FindFirstChild("GameData")
+	local weather = gameData and gameData:FindFirstChild("Mutations") and load(gameData.Mutations)
+	for _, e in ipairs(sortedEntries(weather, seen)) do
+		table.insert(MUT_LIST, e.name)
+		seen[e.name] = true
+	end
+	-- spawn mutations, in the order given (rarest first), ahead of anything else the game data lists
+	for _, name in ipairs({ "Rainbow", "Diamond", "Golden" }) do
+		if not seen[name] then
+			table.insert(MUT_LIST, name)
+			seen[name] = true
+		end
+	end
+	local petMut = gameData and gameData:FindFirstChild("PetMutations") and load(gameData.PetMutations)
+	for _, e in ipairs(sortedEntries(petMut and petMut.Data, seen)) do
+		table.insert(MUT_LIST, e.name)
+		seen[e.name] = true
+	end
+	for i, n in ipairs(MUT_LIST) do MUT_RANK[n] = i end
+	dbg("mutation order (rarest first): %s", table.concat(MUT_LIST, ", "))
+end
+
+-- which known mutations a fruit carries (weather ones sit in "Mutations", spawn ones in "Mutation")
+local function fruitMutationSet(fruit)
+	local found = {}
+	for _, attr in ipairs({ "Mutations", "Mutation", "SpawnMutation" }) do
+		local v = fruit:GetAttribute(attr)
+		if type(v) == "string" and v ~= "" then
+			for _, name in ipairs(MUT_LIST) do
+				if not found[name] and v:find(name, 1, true) then found[name] = true end
+			end
+		end
+	end
+	return found
+end
+
+-- 1) the highest-XP fruit at or over Minimum XP; 2) if there is none, a fruit with a selected
+-- mutation (rarest mutation first, XP only as the tiebreak). Nearest breaks remaining ties.
 local function pickTarget(root)
 	local folder = getFruitFolder()
 	if not folder then return nil end
-	local best
+	local bestXp, bestMut
+	local minXp = state.minXp or 0
 	for _, fruit in ipairs(folder:GetChildren()) do
-		local rarity = fruitRarity(fruit)
 		local prompt = getStealPrompt(fruit)
-		if rarity and state.fruitTargets[rarity] and prompt and prompt.Enabled then
-			local xp = fruitXp(fruit)
-			if (state.minXp or 0) <= 0 or (xp and xp >= state.minXp) then
-				local pos = promptPosition(prompt, fruit)
-				local key = fruitKey(fruit, pos)
-				if (cooldown[key] or 0) <= os.clock() then
-					local rank = FRUIT_RANK[rarity] or 0
-					local dist = (pos - root.Position).Magnitude
-					local score = xp or 0
-					local better = not best
-						or score > best.score
-						or (score == best.score and (rank > best.rank or (rank == best.rank and dist < best.dist)))
-					if better then
-						best = {
-							fruit = fruit, prompt = prompt, pos = pos, rarity = rarity, xp = xp, score = score,
-							rank = rank, dist = dist, key = key, folder = folder,
-						}
+		if prompt and prompt.Enabled then
+			local pos = promptPosition(prompt, fruit)
+			local key = fruitKey(fruit, pos)
+			if (cooldown[key] or 0) <= os.clock() then
+				local xp = fruitXp(fruit)
+				local rarity = fruitRarity(fruit) or "?"
+				local entry = {
+					fruit = fruit, prompt = prompt, pos = pos, rarity = rarity, xp = xp, score = xp or 0,
+					rank = FRUIT_RANK[rarity] or 0, dist = (pos - root.Position).Magnitude, key = key, folder = folder,
+				}
+				if minXp <= 0 or (xp and xp >= minXp) then
+					local better = not bestXp
+						or entry.score > bestXp.score
+						or (entry.score == bestXp.score and (entry.rank > bestXp.rank or (entry.rank == bestXp.rank and entry.dist < bestXp.dist)))
+					if better then bestXp = entry end
+				else
+					local mutRank
+					for name in pairs(fruitMutationSet(fruit)) do
+						if state.mutTargets[name] then
+							local r = MUT_RANK[name]
+							if r and (not mutRank or r < mutRank) then mutRank = r end
+						end
+					end
+					if mutRank then
+						entry.mutRank = mutRank
+						local better = not bestMut
+							or mutRank < bestMut.mutRank
+							or (mutRank == bestMut.mutRank and (entry.score > bestMut.score or (entry.score == bestMut.score and entry.dist < bestMut.dist)))
+						if better then bestMut = entry end
 					end
 				end
 			end
 		end
 	end
-	return best
+	return bestXp or bestMut
 end
 
 local function stopMoving()
@@ -1326,19 +1406,19 @@ local function farmTrip()
 end
 
 -- multi-select dropdown (same layout as the roller's)
-fruitDropdown = FarmTab:Dropdown({
-	Title = "Fruit rarity",
-	Desc = "Steals these rarities, rarest first",
+mutDropdown = FarmTab:Dropdown({
+	Title = "Mutations",
+	Desc = "When nothing meets Minimum XP, steals fruits with these mutations (any XP), rarest mutation first",
 	Values = (function()
 		local values = { SELECT_ALL, CLEAR_ALL }
-		for _, n in ipairs(FRUIT_RARITIES) do table.insert(values, n) end
+		for _, n in ipairs(MUT_LIST) do table.insert(values, n) end
 		return values
 	end)(),
-	Value = fruitSelected(),
+	Value = mutSelected(),
 	Multi = true,
 	AllowNone = true,
 	Callback = function(chosen)
-		if building or applyingFruit then return end
+		if building or applyingMut then return end
 
 		local picked = {}
 		if type(chosen) == "table" then
@@ -1354,20 +1434,20 @@ fruitDropdown = FarmTab:Dropdown({
 		end
 
 		local special = picked[SELECT_ALL] or picked[CLEAR_ALL]
-		table.clear(state.fruitTargets)
+		table.clear(state.mutTargets)
 		if picked[SELECT_ALL] then
-			for _, n in ipairs(FRUIT_RARITIES) do state.fruitTargets[n] = true end
+			for _, n in ipairs(MUT_LIST) do state.mutTargets[n] = true end
 		elseif not picked[CLEAR_ALL] then
 			for n in pairs(picked) do
-				if table.find(FRUIT_RARITIES, n) then state.fruitTargets[n] = true end
+				if table.find(MUT_LIST, n) then state.mutTargets[n] = true end
 			end
 		end
 		saveSettings()
 
 		if special then
-			applyingFruit = true
-			pcall(function() fruitDropdown:Select(fruitSelected()) end)
-			applyingFruit = false
+			applyingMut = true
+			pcall(function() mutDropdown:Select(mutSelected()) end)
+			applyingMut = false
 		end
 	end,
 })
@@ -1472,16 +1552,14 @@ FarmTab:Dropdown({
 
 farmToggle = FarmTab:Toggle({
 	Title = "Auto Steal Fruits",
-	Desc = "Walks to the rarest selected fruit and steals it",
+	Desc = "Steals the highest-XP fruit over your Minimum XP, then selected mutated fruits",
 	Value = false,
 	Callback = function(on)
 		if building or on == state.farm then return end
 
 		if on then
 			local why
-			if #fruitSelected() == 0 then
-				why = "Pick a fruit rarity first"
-			elseif not getFruitFolder() then
+			if not getFruitFolder() then
 				why = "Fruits folder not found"
 			elseif not safezoneCFrame() then
 				why = "Go near spawn once so it can be remembered"
