@@ -49,6 +49,7 @@ local FRUIT_RARITIES = {
 }
 -- mutation names, rarest first (filled in once the game data is read, see MUTATIONS below)
 local MUT_LIST, MUT_RANK = {}, {}
+local ZONES = {} -- area names (filled in below from the game data)
 
 local FRUIT_RANK = {}
 for i, n in ipairs(FRUIT_RARITIES) do FRUIT_RANK[n] = i end
@@ -58,6 +59,7 @@ local state = {
 	autoRoll = false,    -- saved; turned back on after a rejoin
 	autoBuy = false,
 	antiAfk = true,
+	tpAreas = {},        -- [zone] = true: steal there with the teleport trick; other areas just run
 	mutTargets = {},     -- [mutation] = true: stolen even when under Minimum XP
 	farm = false,        -- saved; turned back on after a rejoin
 	earlyTp = true,      -- teleport right after firing the prompt
@@ -72,6 +74,14 @@ local state = {
 	webhookUrl = "",
 	webhookAlerts = true,
 }
+
+local function zoneSelected()
+	local arr = {}
+	for _, n in ipairs(ZONES) do
+		if state.tpAreas[n] then table.insert(arr, n) end
+	end
+	return arr
+end
 
 local function mutSelected()
 	local arr = {}
@@ -115,6 +125,11 @@ local function loadSettings()
 		if type(data.spawnPos) == "table" and tonumber(data.spawnPos.x) and tonumber(data.spawnPos.y) and tonumber(data.spawnPos.z) then
 			state.spawnPos = Vector3.new(data.spawnPos.x, data.spawnPos.y, data.spawnPos.z)
 		end
+		if type(data.tpAreas) == "table" then
+			for _, name in ipairs(data.tpAreas) do
+				if type(name) == "string" then state.tpAreas[name] = true end
+			end
+		end
 		if type(data.fruitMutations) == "table" then
 			for _, name in ipairs(data.fruitMutations) do
 				if type(name) == "string" then state.mutTargets[name] = true end
@@ -141,6 +156,7 @@ local function saveSettings()
 			autoBuy = state.autoBuy,
 			antiAfk = state.antiAfk,
 			fruitMutations = mutSelected(),
+				tpAreas = zoneSelected(),
 			sprintW = state.sprintW,
 				minXp = state.minXp,
 				scanText = state.scanText,
@@ -161,6 +177,7 @@ end
 loadSettings()
 state.sprintW = false  -- option removed
 state.holdSafe = false -- option removed
+state.tpMode = "Instant" -- option removed (the areas dropdown decides teleport vs run)
 
 local farmBusy = false -- true while a fruit trip is running (the roll loop waits)
 
@@ -523,6 +540,8 @@ local FarmTab = Window:Tab({ Title = "Farm", Icon = "sprout" })
 local farmPara, farmToggle
 local mutDropdown
 local applyingMut = false
+local zoneDropdown
+local applyingZone = false
 local cooldown = {}
 
 local function setFarmStatus(text)
@@ -672,6 +691,20 @@ local function fruitXp(fruit)
 	return nil
 end
 
+-- AREAS: the zone names fruits carry in their Zone attribute (from the game's XP table)
+do
+	local ok, t = pcall(function() return require(ReplicatedStorage.GameData.EvolutionXp) end)
+	local zm = ok and type(t) == "table" and t.ZoneMultiplier
+	if type(zm) == "table" then
+		for name in pairs(zm) do
+			if type(name) == "string" then table.insert(ZONES, name) end
+		end
+		table.sort(ZONES)
+	end
+	if #ZONES == 0 then ZONES = { "Galaxy", "Heaven", "Ice", "Jungle", "Ocean", "Sand", "Volcano" } end
+	dbg("areas: %s", table.concat(ZONES, ", "))
+end
+
 -- MUTATIONS: names rarest first. Weather ones come from GameData.Mutations (by multiplier),
 -- then spawn mutations such as Golden from GameData.PetMutations.
 do
@@ -752,7 +785,7 @@ local function pickTarget(root)
 				local xp = fruitXp(fruit)
 				local rarity = fruitRarity(fruit) or "?"
 				local entry = {
-					fruit = fruit, prompt = prompt, pos = pos, rarity = rarity, xp = xp, score = xp or 0,
+					fruit = fruit, prompt = prompt, pos = pos, rarity = rarity, xp = xp, score = xp or 0, zone = fruit:GetAttribute("Zone"),
 					rank = FRUIT_RANK[rarity] or 0, dist = (pos - root.Position).Magnitude, key = key, folder = folder,
 				}
 				if minXp <= 0 or (xp and xp >= minXp) then
@@ -1059,7 +1092,7 @@ end
 
 -- Takes the fruit. The moment it leaves the folder (picked up) it travels to `safe`
 -- before the monster can hit you. Returns: pickedUp, travelWorked.
-local function grabFruit(target, safe)
+local function grabFruit(target, safe, useTp)
 	stopMoving()
 
 	local grabbed, tpDone, tpOk = false, false, false
@@ -1095,7 +1128,16 @@ local function grabFruit(target, safe)
 			end
 		end)
 
-		tpOk = travelTo(safe, "safe")
+		if useTp then
+			tpOk = travelTo(safe, "safe", "Instant")
+		else
+			-- outrun it: run to the safe zone (stops if the game already settled the steal)
+			tpOk = travelTo(safe, "safe", "Run", {
+				timeout = 60,
+				abort = function() return tripSignals.delivered or tripSignals.caught end,
+			})
+			tpOk = tripSignals.delivered or tpOk
+		end
 		tpDone = true
 		if state.holdSafe and (state.tpMode or "Instant") ~= "Run" then
 			task.spawn(holdSafe, safe, 2.5)
@@ -1124,7 +1166,7 @@ local function grabFruit(target, safe)
 
 	-- experiment: fire the prompt and teleport in the very next frame, without waiting for
 	-- the game to confirm the pickup (cuts out the ping delay)
-	local early = state.earlyTp == true and fireproximityprompt ~= nil
+	local early = useTp and state.earlyTp == true and fireproximityprompt ~= nil
 	if early then
 		local delay = math.max(tonumber(state.tpDelay) or 0.1, 0)
 		dbg("GRAB early mode: firing the prompt, teleporting after %.2fs", delay)
@@ -1160,7 +1202,7 @@ local function grabFruit(target, safe)
 
 	conn:Disconnect()
 	local t = os.clock()
-	while grabbed and not tpDone and os.clock() - t < 45 do
+	while grabbed and not tpDone and os.clock() - t < 75 do
 		task.wait()
 	end
 	if not grabbed then
@@ -1307,6 +1349,8 @@ local function farmTripBody()
 	dbg("  safe=%s liveSpawn=%s home=%s streaming=%s", v3(safe.Position), liveSpawn and v3(liveSpawn.Position) or "not loaded", v3(home.Position), tostring(workspace.StreamingEnabled))
 	dbg("  %s", snap())
 
+	local useTp = state.tpAreas[tostring(target.zone or "")] == true
+	dbg("  area=%s -> %s", tostring(target.zone), useTp and "teleport trick" or "outrun it")
 	setFarmStatus("Running to " .. label .. " (speed " .. math.floor(hum0.WalkSpeed) .. ")")
 	local stopDist = math.max(4, (target.prompt.MaxActivationDistance or 10) * 0.8)
 
@@ -1324,7 +1368,7 @@ local function farmTripBody()
 	end
 
 	setFarmStatus("Stealing " .. label)
-	local grabbed, tpOk = grabFruit(target, safe)
+	local grabbed, tpOk = grabFruit(target, safe, useTp)
 	if not grabbed then
 		cooldown[target.key] = os.clock() + RETRY_COOLDOWN
 		failedCount += 1
@@ -1385,7 +1429,9 @@ local function farmTripBody()
 
 	-- back to where the trip started, then on to the next fruit
 	holdId += 1 -- stop any "keep teleporting" before going home
-	travelTo(home, "home")
+	if useTp then
+		travelTo(home, "home", "Instant")
+	end
 	task.wait(0.5)
 end
 
@@ -1448,6 +1494,53 @@ mutDropdown = FarmTab:Dropdown({
 			applyingMut = true
 			pcall(function() mutDropdown:Select(mutSelected()) end)
 			applyingMut = false
+		end
+	end,
+})
+
+-- multi-select dropdown (same layout as the roller's)
+zoneDropdown = FarmTab:Dropdown({
+	Title = "Teleport areas",
+	Desc = "Fruits in these areas use the teleport trick. Other areas: it just steals and runs to spawn",
+	Values = (function()
+		local values = { SELECT_ALL, CLEAR_ALL }
+		for _, n in ipairs(ZONES) do table.insert(values, n) end
+		return values
+	end)(),
+	Value = zoneSelected(),
+	Multi = true,
+	AllowNone = true,
+	Callback = function(chosen)
+		if building or applyingZone then return end
+
+		local picked = {}
+		if type(chosen) == "table" then
+			for k, v in pairs(chosen) do
+				if type(v) == "string" then
+					picked[v] = true
+				elseif v == true and type(k) == "string" then
+					picked[k] = true
+				end
+			end
+		elseif type(chosen) == "string" then
+			picked[chosen] = true
+		end
+
+		local special = picked[SELECT_ALL] or picked[CLEAR_ALL]
+		table.clear(state.tpAreas)
+		if picked[SELECT_ALL] then
+			for _, n in ipairs(ZONES) do state.tpAreas[n] = true end
+		elseif not picked[CLEAR_ALL] then
+			for n in pairs(picked) do
+				if table.find(ZONES, n) then state.tpAreas[n] = true end
+			end
+		end
+		saveSettings()
+
+		if special then
+			applyingZone = true
+			pcall(function() zoneDropdown:Select(zoneSelected()) end)
+			applyingZone = false
 		end
 	end,
 })
@@ -1528,24 +1621,6 @@ FarmTab:Dropdown({
 			state.tpDelay = n
 			saveSettings()
 			dbg("teleport delay set to %.2f", n)
-		end
-	end,
-})
-
-FarmTab:Dropdown({
-	Title = "Safe-zone travel",
-	Desc = "Instant = teleport, Hops = short jumps, Run = run there",
-	Values = { "Instant", "Hops", "Run" },
-	Value = state.tpMode or "Instant",
-	Multi = false,
-	AllowNone = false,
-	Callback = function(choice)
-		if building then return end
-		if type(choice) == "table" then choice = choice.Title or choice[1] end
-		if choice == "Instant" or choice == "Hops" or choice == "Run" then
-			state.tpMode = choice
-			saveSettings()
-			dbg("travel mode set to %s", choice)
 		end
 	end,
 })
