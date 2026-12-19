@@ -63,6 +63,7 @@ local state = {
 	mutTargets = {},     -- [mutation] = true: stolen even when under Minimum XP
 	farm = false,        -- saved; turned back on after a rejoin
 	earlyTp = true,      -- teleport right after firing the prompt
+	settle = 0.15,       -- seconds to stand still at the fruit before stealing
 	tpDelay = 0.0,       -- seconds to wait after firing before teleporting
 	sprintW = true,      -- farm walks by holding W + Shift
 	holdSafe = false,    -- keep re-teleporting after pickup (experiment)
@@ -117,6 +118,9 @@ local function loadSettings()
 		resume.farm = data.farm == true
 		state.holdSafe = data.holdSafe == true
 		state.debug = data.debug ~= false
+		if tonumber(data.settle) and tonumber(data.settle) >= 0 and tonumber(data.settle) <= 1 then
+			state.settle = tonumber(data.settle)
+		end
 		if tonumber(data.tpDelay) and tonumber(data.tpDelay) >= 0 and tonumber(data.tpDelay) <= 0.5 then
 			state.tpDelay = tonumber(data.tpDelay)
 		end
@@ -166,6 +170,7 @@ local function saveSettings()
 				earlyTp = state.earlyTp,
 				holdSafe = state.holdSafe,
 				tpDelay = state.tpDelay,
+				settle = state.settle,
 				tpMode = state.tpMode,
 				debug = state.debug,
 			spawnPos = state.spawnPos and { x = state.spawnPos.X, y = state.spawnPos.Y, z = state.spawnPos.Z } or nil,
@@ -1365,6 +1370,37 @@ local function waitUntilStanding(maxWait)
 	end
 end
 
+-- Stops dead at the fruit before stealing. At sprint speed the character keeps sliding for a
+-- few studs, so it can fire while still moving (or run straight past the fruit). This brakes it,
+-- waits a moment, and if it ended up out of the prompt's range walks the last bit and settles again.
+local function settleAtFruit(target)
+	for attempt = 1, 2 do
+		stopMoving()
+		local braked = os.clock()
+		while os.clock() - braked < 0.6 do
+			local _, hum, r = getCharacter()
+			if not (hum and r) then return end
+			hum:Move(Vector3.zero, false)
+			local v = r.AssemblyLinearVelocity
+			if Vector3.new(v.X, 0, v.Z).Magnitude < 2 then break end
+			r.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0) -- kill the sideways slide
+			task.wait()
+		end
+		task.wait(math.max(tonumber(state.settle) or 0, 0))
+
+		local _, _, r = getCharacter()
+		if not r then return end
+		local dist = (r.Position - target.pos).Magnitude
+		local range = target.prompt.MaxActivationDistance or 10
+		dbg("SETTLE attempt %d: stopped %.1f studs from the prompt (range %.1f)", attempt, dist, range)
+		if dist <= range * 0.9 then return end
+		-- slid out of range (or never got close enough): walk the rest of the way, then settle again
+		if attempt == 1 then
+			walkTo(target, math.max(4, range * 0.5))
+		end
+	end
+end
+
 local function farmTripBody()
 	waitUntilStanding(4)
 	local _, hum0, root = getCharacter()
@@ -1464,6 +1500,7 @@ local function farmTripBody()
 	end
 
 	setFarmStatus("Stealing " .. label)
+	settleAtFruit(target)
 	local grabbed, tpOk = grabFruit(target, safe, useTp)
 	if not grabbed then
 		cooldown[target.key] = os.clock() + RETRY_COOLDOWN
@@ -1696,6 +1733,28 @@ FarmTab:Toggle({
 		state.earlyTp = on
 		saveSettings()
 		dbg("early teleport set to %s", tostring(on))
+	end,
+})
+
+FarmTab:Dropdown({
+	Title = "Stand still before stealing",
+	Desc = "Seconds it stops at the fruit before firing, so it doesn't steal while still running",
+	Values = { "0.00", "0.10", "0.15", "0.20", "0.30", "0.50" },
+	Value = (function()
+		local label = string.format("%.2f", tonumber(state.settle) or 0.15)
+		return table.find({ "0.00", "0.10", "0.15", "0.20", "0.30", "0.50" }, label) and label or "0.15"
+	end)(),
+	Multi = false,
+	AllowNone = false,
+	Callback = function(choice)
+		if building then return end
+		if type(choice) == "table" then choice = choice.Title or choice[1] end
+		local n = tonumber(choice)
+		if n then
+			state.settle = n
+			saveSettings()
+			dbg("stand-still time set to %.2f", n)
+		end
 	end,
 })
 
